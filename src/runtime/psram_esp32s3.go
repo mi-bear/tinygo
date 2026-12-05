@@ -59,6 +59,23 @@ func romSpiFlashDisableCache(cpuid uint32, savedState *uint32)
 //export rom_spi_flash_restore_cache
 func romSpiFlashRestoreCache(cpuid uint32, savedState uint32)
 
+// SPI0/SPI1 SMEM/FMEM clock divider for a fixed 40 MHz speed.
+// SCLK = source/(N+1), H=((N+1)/2)-1, L=N.
+const (
+	spiClkCntN = 1
+	spiClkCntH = 0
+	spiClkCntL = 1
+)
+
+// powerUpMSPI enables the SPI0/SPI1 peripheral clock, clears their resets and
+// keeps the MMU table powered.
+func powerUpMSPI() {
+	esp.SYSTEM.SetPERIP_CLK_EN0_SPI01_CLK_EN(1)
+	esp.SYSTEM.SetPERIP_RST_EN0_SPI01_RST(0)
+	esp.EXTMEM.SetCACHE_MMU_POWER_CTRL_CACHE_MMU_MEM_FORCE_ON(1)
+	esp.EXTMEM.SetCACHE_MMU_POWER_CTRL_CACHE_MMU_MEM_FORCE_PU(1)
+}
+
 // setPSRAMClockDivider sets SPI0's SRAM (PSRAM) clock and SPI1's FMEM (flash)
 // clock divider. SCLK = source/(N+1), H=((N+1)/2)-1, L=N.
 //

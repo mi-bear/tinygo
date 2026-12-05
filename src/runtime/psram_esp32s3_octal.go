@@ -1,4 +1,4 @@
-//go:build esp32s3 && machine.psram
+//go:build esp32s3 && machine.psram && !machine.psram_quad
 
 // Octal SPI (OPI) PSRAM support for ESP32-S3 (e.g. ESP32-S3-WROOM-1U-N16R8,
 // combo modules with in-package Octal PSRAM). Octal PSRAM uses 8 data
@@ -80,14 +80,6 @@ const (
 	csSetupTime = 3 // OCT_PSRAM_CS_SETUP_TIME.
 	csHoldDelay = 2 // OCT_PSRAM_CS_HOLD_DELAY.
 
-	// SPI0/SPI1 SMEM/FMEM clock divider for a fixed 40 MHz bring-up/fallback
-	// speed. SCLK = source/(N+1), H=((N+1)/2)-1, L=N. Also the speed
-	// calibratePSRAMTiming reverts to if the 80 MHz DTR timing sweep can't
-	// find a working config -- same din_mode/din_num/extra-dummy of 0 as
-	// this bring-up path, which already passed checkPSRAMConnected.
-	spiClkCntN = 1
-	spiClkCntH = 0
-	spiClkCntL = 1
 )
 
 // initPSRAM performs the Octal PSRAM bring-up sequence, mirroring
@@ -103,13 +95,7 @@ func initPSRAM() string {
 	psramStart := uintptr(unsafe.Pointer(&_psram_start))
 	mmuPages := uint32(psramDeclaredSize() / 65536)
 
-	// Enable SPI0/SPI1 peripheral clock and clear resets.
-	esp.SYSTEM.SetPERIP_CLK_EN0_SPI01_CLK_EN(1)
-	esp.SYSTEM.SetPERIP_RST_EN0_SPI01_RST(0)
-
-	// Ensure MMU table power is enabled and force-on.
-	esp.EXTMEM.SetCACHE_MMU_POWER_CTRL_CACHE_MMU_MEM_FORCE_ON(1)
-	esp.EXTMEM.SetCACHE_MMU_POWER_CTRL_CACHE_MMU_MEM_FORCE_PU(1)
+	powerUpMSPI()
 
 	// CS1 pin (GPIO26): function 0 is the dedicated SPICS1 signal and the
 	// IO_MUX reset default; function 1 switches the pin to plain GPIO,
@@ -138,6 +124,10 @@ func initPSRAM() string {
 	esp.SPI0.SetSPI_SMEM_AC_SPI_SMEM_CS_HOLD_DELAY(csHoldDelay)
 
 	// Fixed low-speed clock for SPI0 and SPI1 (no DQS/timing calibration).
+	// It is also the speed calibratePSRAMTiming reverts to if the 80 MHz DTR
+	// timing sweep can't find a working config -- same din_mode/din_num/
+	// extra-dummy of 0 as this bring-up path, which already passed
+	// checkPSRAMConnected.
 	setPSRAMClockDivider(spiClkCntN, spiClkCntH, spiClkCntL)
 
 	// Variable-dummy DDR mode on SPI1, no DTR read/write swap
