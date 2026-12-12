@@ -5,7 +5,6 @@ package machine
 import (
 	"device/esp"
 	"device/riscv"
-	"errors"
 	"runtime/interrupt"
 	"runtime/volatile"
 	"sync"
@@ -19,6 +18,17 @@ const deviceName = esp.Device
 const maxPin = 55
 
 const cpuInterruptFromPin = 6
+
+// CurrentCore returns the core number the call was made from.
+func CurrentCore() int {
+	return int(currentCPU())
+}
+
+//go:linkname currentCPU runtime.currentCPU
+func currentCPU() uint32
+
+// NumCores returns number of cores available on the device.
+func NumCores() int { return 2 }
 
 // CPUFrequency returns the current CPU frequency of the chip.
 func CPUFrequency() uint32 {
@@ -163,11 +173,11 @@ func (p Pin) configure(config PinConfig, signal uint32) {
 // outFunc returns the FUNCx_OUT_SEL_CFG register used for configuring the
 // output function selection.
 func (p Pin) outFunc() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.FUNC0_OUT_SEL_CFG), uintptr(p)*4))
+	return &esp.GPIO.FUNC_OUT_SEL_CFG[p]
 }
 
 func (p Pin) pinReg() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.PIN0), uintptr(p)*4))
+	return &esp.GPIO.PIN[p]
 }
 
 // inFunc returns the FUNCy_IN_SEL_CFG register used for configuring the input
@@ -180,12 +190,7 @@ func inFunc(signal uint32) *volatile.Register32 {
 // mux returns the I/O mux configuration register corresponding to the given
 // GPIO pin.
 func (p Pin) mux() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.IO_MUX.GPIO0), uintptr(p)*4))
-}
-
-// pin returns the PIN register corresponding to the given GPIO pin.
-func (p Pin) pin() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.PIN0), uintptr(p)*4))
+	return &esp.IO_MUX.GPIO[p]
 }
 
 // Set the pin to high or low.
@@ -259,7 +264,7 @@ func (p Pin) SetInterrupt(change PinChange, callback func(Pin)) (err error) {
 
 	if callback == nil {
 		// Disable this pin interrupt
-		p.pin().ClearBits(esp.GPIO_PIN_INT_TYPE_Msk | esp.GPIO_PIN_INT_ENA_Msk)
+		p.pinReg().ClearBits(esp.GPIO_PIN_INT_TYPE_Msk | esp.GPIO_PIN_INT_ENA_Msk)
 
 		if pinCallbacks[p] != nil {
 			pinCallbacks[p] = nil
@@ -279,8 +284,8 @@ func (p Pin) SetInterrupt(change PinChange, callback func(Pin)) (err error) {
 		return err
 	}
 
-	p.pin().Set(
-		(p.pin().Get() & ^uint32(esp.GPIO_PIN_INT_TYPE_Msk|esp.GPIO_PIN_INT_ENA_Msk)) |
+	p.pinReg().Set(
+		(p.pinReg().Get() & ^uint32(esp.GPIO_PIN_INT_TYPE_Msk|esp.GPIO_PIN_INT_ENA_Msk)) |
 			uint32(change)<<esp.GPIO_PIN_INT_TYPE_Pos | uint32(1)<<esp.GPIO_PIN_INT_ENA_Pos)
 
 	return nil
@@ -312,25 +317,6 @@ func setupPinInterrupt() error {
 	}).Enable()
 }
 
-func init() {
-	UART0.interrupt = interrupt.New(cpuInterruptFromUART0, _UART0.serveInterrupt)
-	UART1.interrupt = interrupt.New(cpuInterruptFromUART1, _UART1.serveInterrupt)
-}
-
-var (
-	DefaultUART = UART0
-
-	UART0  = &_UART0
-	_UART0 = UART{Bus: esp.UART0, Buffer: NewRingBuffer()}
-	UART1  = &_UART1
-	_UART1 = UART{Bus: esp.UART1, Buffer: NewRingBuffer()}
-
-	errSamePins         = errors.New("UART: invalid pin combination")
-	errWrongUART        = errors.New("UART: unsupported UARTn")
-	errWrongBitSize     = errors.New("UART: invalid data size")
-	errWrongStopBitSize = errors.New("UART: invalid bit size")
-)
-
 // GPIO matrix signal indices for UART peripherals on the ESP32-P4.
 // Source: ESP-IDF components/soc/esp32p4/include/soc/gpio_sig_map.h
 const (
@@ -339,12 +325,6 @@ const (
 )
 
 const uartClockFreq = 40_000_000 // XTAL_CLK, CLK_SRC_SEL 0. See ESP-IDF hal/esp32p4/include/hal/uart_ll.h uart_ll_set_sclk.
-
-type registerSet struct {
-	cpuInterrupt     uint32
-	interruptMapReg  *volatile.Register32
-	gpioMatrixSignal uint32
-}
 
 const (
 	cpuInterruptFromUART0 = 7
@@ -367,62 +347,6 @@ func busFor(bus *esp.UART_Type) registerSet {
 		}
 	default:
 		return registerSet{}
-	}
-}
-
-func (uart *UART) configure(config UARTConfig, regs registerSet) error {
-	// Disable TX/RX clock during configuration.
-	uart.Bus.SetCLK_CONF_TX_SCLK_EN(0)
-	uart.Bus.SetCLK_CONF_RX_SCLK_EN(0)
-
-	uart.SetBaudRate(config.BaudRate)
-	uart.setFormat(defaultDataBits, defaultStopBit, defaultParity)
-
-	// Set UART mode (disable RS485 and IrDA).
-	uart.Bus.SetRS485_CONF_RS485_EN(0)
-	uart.Bus.SetRS485_CONF_RS485TX_RX_EN(0)
-	uart.Bus.SetRS485_CONF_RS485RXBY_TX_EN(0)
-	uart.Bus.SetCONF0_IRDA_EN(0)
-	// Disable hw-flow control.
-	uart.Bus.SetCONF0_TX_FLOW_EN(0)
-
-	// Synchronize values into Core Clock.
-	uart.Bus.SetREG_UPDATE(1)
-
-	uart.setupPins(config, regs)
-	uart.configureInterrupt(regs)
-	uart.enableTransmitter()
-	uart.enableReceiver()
-
-	// Synchronize CONF0_SYNC/CONF1 writes from enableTransmitter/enableReceiver.
-	uart.Bus.SetREG_UPDATE(1)
-
-	// Start TX/RX.
-	uart.Bus.SetCLK_CONF_TX_SCLK_EN(1)
-	uart.Bus.SetCLK_CONF_RX_SCLK_EN(1)
-	return nil
-}
-
-// uartSync copies the configuration registers into the UART core clock domain.
-// See ESP-IDF hal/esp32p4/include/hal/uart_ll.h uart_ll_update.
-func uartSync(bus *esp.UART_Type) {
-	bus.SetREG_UPDATE(1)
-	for bus.GetREG_UPDATE() != 0 {
-	}
-}
-
-func (uart *UART) setFormat(dataBits, stopBits int, parity UARTParity) {
-	uart.Bus.SetCONF0_BIT_NUM(uint32(dataBits - 5))
-	uart.Bus.SetCONF0_STOP_BIT_NUM(uint32(stopBits))
-	switch parity {
-	case ParityNone:
-		uart.Bus.SetCONF0_PARITY_EN(0)
-	case ParityEven:
-		uart.Bus.SetCONF0_PARITY_EN(1)
-		uart.Bus.SetCONF0_PARITY(0)
-	case ParityOdd:
-		uart.Bus.SetCONF0_PARITY_EN(1)
-		uart.Bus.SetCONF0_PARITY(1)
 	}
 }
 
@@ -493,12 +417,4 @@ func uartEnableTX(pin Pin) {
 	} else {
 		esp.GPIO.ENABLE1_W1TS.Set(1 << (pin - 32))
 	}
-}
-
-func uartSetTXFIFORST(bus *esp.UART_Type, value uint32) {
-	bus.SetCONF0_TXFIFO_RST(value)
-}
-
-func uartSetRXFIFORST(bus *esp.UART_Type, value uint32) {
-	bus.SetCONF0_RXFIFO_RST(value)
 }

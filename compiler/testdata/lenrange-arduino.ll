@@ -5,12 +5,19 @@ target triple = "avr"
 
 %main.sliceField = type { { ptr, i16, i16 }, i32 }
 
-@llvm.used = appending global [1 x ptr] [ptr addrspacecast (ptr addrspace(1) @main.indirectResult to ptr)]
+@llvm.used = appending global [1 x ptr] [ptr addrspacecast (ptr addrspace(1) @main.indirectResult to ptr)], section "llvm.metadata"
 @tinygo.indirect-abi = appending global [1 x ptr] [ptr addrspacecast (ptr addrspace(1) @main.indirectResult to ptr)]
 
 ; Function Attrs: nounwind
-define hidden void @main.init(ptr %context) unnamed_addr addrspace(1) #0 {
+define internal void @"main.init$vars"(ptr %context) unnamed_addr addrspace(1) #0 {
 entry:
+  ret void
+}
+
+; Function Attrs: nounwind
+define hidden void @main.init(ptr %0) unnamed_addr addrspace(1) #0 {
+entry:
+  call addrspace(1) void @"main.init$vars"(ptr undef)
   ret void
 }
 
@@ -60,34 +67,13 @@ entry:
 ; Function Attrs: nounwind
 define hidden i32 @main.nestedArg(ptr readonly %s.text.data, i16 %s.text.len, i32 %s.n, ptr %context) unnamed_addr addrspace(1) #0 {
 entry:
-  %s = call align 1 dereferenceable(8) addrspace(1) ptr @runtime.alloc(i16 8, ptr nonnull inttoptr (i16 49 to ptr), ptr undef) #0
-  store ptr %s.text.data, ptr %s, align 1
-  %s.repack4 = getelementptr inbounds nuw i8, ptr %s, i16 2
-  store i16 %s.text.len, ptr %s.repack4, align 1
-  %s.repack2 = getelementptr inbounds nuw i8, ptr %s, i16 4
-  store i32 %s.n, ptr %s.repack2, align 1
-  br i1 false, label %deref.throw, label %deref.next
-
-deref.next:                                       ; preds = %entry
-  br i1 false, label %deref.throw, label %deref.next1
-
-deref.next1:                                      ; preds = %deref.next
-  %0 = getelementptr inbounds nuw i8, ptr %s, i16 4
-  %.elt6 = getelementptr inbounds nuw i8, ptr %s, i16 2
-  %.unpack7 = load i16, ptr %.elt6, align 1
-  %len.int = zext i16 %.unpack7 to i32
-  %1 = load i32, ptr %0, align 1
-  %2 = add i32 %1, %len.int
-  ret i32 %2
-
-deref.throw:                                      ; preds = %deref.next, %entry
-  unreachable
+  %len.int = zext i16 %s.text.len to i32
+  %0 = add i32 %s.n, %len.int
+  ret i32 %0
 }
 
 ; Function Attrs: allockind("alloc,zeroed") allocsize(0)
 declare noalias nonnull ptr @runtime.alloc(i16, ptr, ptr) addrspace(1) #1
-
-declare void @runtime.nilPanic(ptr) addrspace(1)
 
 ; Function Attrs: nounwind
 define hidden i32 @main.unexpandedArg(%main.sliceField %s, ptr %context) unnamed_addr addrspace(1) #0 {
@@ -96,54 +82,27 @@ entry:
   %s.elt = extractvalue %main.sliceField %s, 0
   %s.elt.elt = extractvalue { ptr, i16, i16 } %s.elt, 0
   store ptr %s.elt.elt, ptr %s1, align 1
-  %s1.repack5 = getelementptr inbounds nuw i8, ptr %s1, i16 2
-  %s.elt.elt6 = extractvalue { ptr, i16, i16 } %s.elt, 1
-  store i16 %s.elt.elt6, ptr %s1.repack5, align 1
-  %s1.repack7 = getelementptr inbounds nuw i8, ptr %s1, i16 4
-  %s.elt.elt8 = extractvalue { ptr, i16, i16 } %s.elt, 2
-  store i16 %s.elt.elt8, ptr %s1.repack7, align 1
-  %s1.repack3 = getelementptr inbounds nuw i8, ptr %s1, i16 6
-  %s.elt4 = extractvalue %main.sliceField %s, 1
-  store i32 %s.elt4, ptr %s1.repack3, align 1
-  br i1 false, label %deref.throw, label %deref.next
-
-deref.next:                                       ; preds = %entry
-  br i1 false, label %deref.throw, label %deref.next2
-
-deref.next2:                                      ; preds = %deref.next
-  %0 = getelementptr inbounds nuw i8, ptr %s1, i16 6
-  %.elt9 = getelementptr inbounds nuw i8, ptr %s1, i16 2
-  %.unpack10 = load i16, ptr %.elt9, align 1
-  %len.int = zext i16 %.unpack10 to i32
-  %1 = load i32, ptr %0, align 1
-  %2 = add i32 %1, %len.int
-  ret i32 %2
-
-deref.throw:                                      ; preds = %deref.next, %entry
-  unreachable
+  %s1.repack4 = getelementptr inbounds nuw i8, ptr %s1, i16 2
+  %s.elt.elt5 = extractvalue { ptr, i16, i16 } %s.elt, 1
+  store i16 %s.elt.elt5, ptr %s1.repack4, align 1
+  %s1.repack6 = getelementptr inbounds nuw i8, ptr %s1, i16 4
+  %s.elt.elt7 = extractvalue { ptr, i16, i16 } %s.elt, 2
+  store i16 %s.elt.elt7, ptr %s1.repack6, align 1
+  %s1.repack2 = getelementptr inbounds nuw i8, ptr %s1, i16 6
+  %s.elt3 = extractvalue %main.sliceField %s, 1
+  store i32 %s.elt3, ptr %s1.repack2, align 1
+  %.elt8 = getelementptr inbounds nuw i8, ptr %s1, i16 2
+  %.unpack9 = load i16, ptr %.elt8, align 1
+  %len.int = zext i16 %.unpack9 to i32
+  %0 = add i32 %s.elt3, %len.int
+  ret i32 %0
 }
 
 ; Function Attrs: nounwind
 define hidden i32 @main.ordinaryFields(i32 %s.len, i32 %s.cap, ptr %context) unnamed_addr addrspace(1) #0 {
 entry:
-  %s = call align 1 dereferenceable(8) addrspace(1) ptr @runtime.alloc(i16 8, ptr nonnull inttoptr (i16 3 to ptr), ptr undef) #0
-  store i32 %s.len, ptr %s, align 1
-  %s.repack2 = getelementptr inbounds nuw i8, ptr %s, i16 4
-  store i32 %s.cap, ptr %s.repack2, align 1
-  br i1 false, label %deref.throw, label %deref.next
-
-deref.next:                                       ; preds = %entry
-  br i1 false, label %deref.throw, label %deref.next1
-
-deref.next1:                                      ; preds = %deref.next
-  %0 = getelementptr inbounds nuw i8, ptr %s, i16 4
-  %1 = load i32, ptr %s, align 1
-  %2 = load i32, ptr %0, align 1
-  %3 = add i32 %1, %2
-  ret i32 %3
-
-deref.throw:                                      ; preds = %deref.next, %entry
-  unreachable
+  %0 = add i32 %s.len, %s.cap
+  ret i32 %0
 }
 
 ; Function Attrs: nounwind

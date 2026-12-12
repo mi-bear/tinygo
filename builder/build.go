@@ -204,11 +204,17 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (*BuildR
 		libcDependencies = append(libcDependencies, libcJob)
 	case "wasi-libc":
 		lib := libWasiLibc
-		if slices.Contains(config.BuildTags(), "wasip2") {
+		switch config.WasiLibcName() {
+		case "wasi-libc-wasip2":
 			if llvm.VersionMajor < 22 {
 				return nil, fmt.Errorf("target wasip2 requires clang 22 or newer, but TinyGo uses LLVM %s", llvm.Version)
 			}
 			lib = libWasiLibcWasip2
+		case "wasi-libc-wasip3":
+			if llvm.VersionMajor < 23 {
+				return nil, fmt.Errorf("target wasip3 requires clang 23 or newer, but TinyGo uses LLVM %s", llvm.Version)
+			}
+			lib = libWasiLibcWasip3
 		}
 		libcJob, unlock, err := lib.load(config, tmpdir)
 		if err != nil {
@@ -518,11 +524,15 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (*BuildR
 					// Compile the code (if there is any) to bitcode.
 					flags := append([]string{"-c", "-emit-llvm", "-o", f.Name() + ".bc", f.Name()}, pkg.CFlags...)
 					flags = append(flags, "-working-directory="+tmpdir)
+					// clang records -working-directory as DW_AT_comp_dir, and the
+					// temporary directory is random per run, so map it either way.
+					remapDir := pkg.RecordedDir()
 					if config.TrimPath() {
-						flags = append(flags,
-							compileopts.FilePrefixMap(tmpdir, config.CSourcePath(pkg.RecordedDir())),
-						)
+						remapDir = config.CSourcePath(remapDir)
+					} else {
+						flags = append(flags, "-fdebug-compilation-dir="+remapDir)
 					}
+					flags = append(flags, compileopts.FilePrefixMap(tmpdir, remapDir))
 					if config.Options.PrintCommands != nil {
 						config.Options.PrintCommands("clang", flags...)
 					}
@@ -1021,10 +1031,9 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (*BuildR
 				ldflags = append(ldflags,
 					"-mllvm", "-code-model="+config.CodeModel())
 			}
-			if sizeLevel >= 2 {
-				// Workaround with roughly the same effect as
-				// https://reviews.llvm.org/D119342.
-				// Can hopefully be removed in LLVM 19.
+			if sizeLevel >= 2 && llvm.VersionMajor < 19 {
+				// LLVM 19 and later skip loop header duplication for minsize
+				// functions, see https://reviews.llvm.org/D119342.
 				ldflags = append(ldflags,
 					"-mllvm", "--rotation-max-header-size=0")
 			}
@@ -1238,7 +1247,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (*BuildR
 		if err != nil {
 			return nil, err
 		}
-	case "esp32", "esp32-img", "esp32c3", "esp32s3", "esp32c6", "esp32h2", "esp32p4", "esp8266":
+	case "esp32", "esp32-img", "esp32c3", "esp32s3", "esp32c5", "esp32c6", "esp32h2", "esp32p4", "esp8266":
 		// Special format for the ESP family of chips (parsed by the ROM
 		// bootloader).
 		result.Binary = filepath.Join(tmpdir, "main"+outext)
@@ -1370,6 +1379,8 @@ func createEmbedObjectFile(data, hexSum, sourceFile, sourceDir, tmpdir string, c
 	)
 	dibuilder.Finalize()
 	dibuilder.Destroy()
+
+	compilerConfig.AddTargetABIFlag(mod)
 
 	// Write this LLVM module out as an object file.
 	machine, err := compiler.NewTargetMachine(compilerConfig)

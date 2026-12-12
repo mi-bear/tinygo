@@ -5,7 +5,7 @@ package runtime
 import (
 	"internal/cm"
 
-	exit "internal/wasi/cli/v0.2.12/exit"
+	wasiexit "internal/wasi/cli/v0.2.12/exit"
 	stdout "internal/wasi/cli/v0.2.12/stdout"
 	monotonicclock "internal/wasi/clocks/v0.2.12/monotonic-clock"
 	wallclock "internal/wasi/clocks/v0.2.12/wall-clock"
@@ -16,10 +16,16 @@ const putcharBufferSize = 120
 
 // Using global variables to avoid heap allocation.
 var (
-	putcharStdout        = stdout.GetStdout()
-	putcharBuffer        = [putcharBufferSize]byte{}
-	putcharPosition uint = 0
+	putcharStdout   stdout.OutputStream
+	putcharBuffer   [putcharBufferSize]byte
+	putcharPosition uint
 )
+
+// initPutchar opens stdout before initAll, because interp cannot evaluate the
+// stdout.GetStdout import.
+func initPutchar() {
+	putcharStdout = stdout.GetStdout()
+}
 
 func putchar(c byte) {
 	putcharBuffer[putcharPosition] = c
@@ -55,9 +61,8 @@ func abort() {
 	trap()
 }
 
-//go:linkname syscall_Exit syscall.Exit
-func syscall_Exit(code int) {
-	exit.Exit(code != 0)
+func exit(code int) {
+	wasiexit.Exit(code != 0)
 }
 
 // WASIp2 does not use wasi-libc's stdio.

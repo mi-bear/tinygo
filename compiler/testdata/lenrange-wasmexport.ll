@@ -3,13 +3,20 @@ source_filename = "lenrange-wasmexport.go"
 target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
 target triple = "wasm32-unknown-wasip1"
 
-@llvm.used = appending global [1 x ptr] [ptr @"main.exportString#wasmexport"]
+@llvm.used = appending global [1 x ptr] [ptr @"main.exportString#wasmexport"], section "llvm.metadata"
 
 declare void @runtime.trackPointer(ptr readonly captures(none), ptr, ptr) #0
 
 ; Function Attrs: nounwind
-define hidden void @main.init(ptr %context) unnamed_addr #1 {
+define internal void @"main.init$vars"(ptr %context) unnamed_addr #1 {
 entry:
+  ret void
+}
+
+; Function Attrs: nounwind
+define hidden void @main.init(ptr %0) unnamed_addr #1 {
+entry:
+  call void @"main.init$vars"(ptr undef)
   ret void
 }
 

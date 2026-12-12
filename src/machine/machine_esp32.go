@@ -162,13 +162,13 @@ func (p Pin) configure(config PinConfig, signal uint32) {
 // outFunc returns the FUNCx_OUT_SEL_CFG register used for configuring the
 // output function selection.
 func (p Pin) outFunc() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.FUNC0_OUT_SEL_CFG), uintptr(p)*4))
+	return &esp.GPIO.FUNC_OUT_SEL_CFG[p]
 }
 
 // inFunc returns the FUNCy_IN_SEL_CFG register used for configuring the input
 // function selection.
 func inFunc(signal uint32) *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.FUNC0_IN_SEL_CFG), uintptr(signal)*4))
+	return &esp.GPIO.FUNC_IN_SEL_CFG[signal]
 }
 
 // Set the pin to high or low.
@@ -491,19 +491,28 @@ var (
 		txrxSignal:   198,
 		rtsctsSignal: 199,
 	}
-
-	uartInterruptConfigured bool
 )
 
-// CPU interrupt line used for all UART peripherals.
+func init() {
+	UART0.interrupt = interrupt.New(cpuInterruptFromUART0, _UART0.serveInterrupt)
+	UART1.interrupt = interrupt.New(cpuInterruptFromUART1, _UART1.serveInterrupt)
+	UART2.interrupt = interrupt.New(cpuInterruptFromUART2, _UART2.serveInterrupt)
+}
+
+// CPU interrupt lines used for the UART peripherals.
 //
 // On the ESP32 (Xtensa LX6) the 32 CPU interrupt lines have fixed hardware
 // roles. Lines 6, 7, 11, 14, 15, 16 and 29 are internal (Xtensa timers,
 // software and profiling/NMI) and are NOT wired to the peripheral interrupt
 // matrix, so a peripheral routed to one of them via DPORT never fires.
 // The usable level-1 peripheral lines are 2, 3, 5, 8, 9, 10 (edge), 12, 13,
-// 17 and 18. We use line 8 for UART (9 is the timer alarm, 10 is GPIO).
-const cpuInterruptFromUART = 8
+// 17 and 18. 3 is the cross-core interrupt, 9 is the timer alarm and 10 is
+// GPIO. espradio uses 12, 13 and 17.
+const (
+	cpuInterruptFromUART0 = 8
+	cpuInterruptFromUART1 = 2
+	cpuInterruptFromUART2 = 5
+)
 
 // uartInterrupts is the set of UART interrupt flags we care about for RX.
 const uartInterrupts = esp.UART_INT_ENA_RXFIFO_FULL |
@@ -516,6 +525,8 @@ const uartInterrupts = esp.UART_INT_ENA_RXFIFO_FULL |
 type UART struct {
 	Bus    *esp.UART_Type
 	Buffer *RingBuffer
+
+	interrupt interrupt.Interrupt
 
 	txrxSignal           uint32
 	rtsctsSignal         uint32
@@ -597,33 +608,16 @@ func (uart *UART) configureInterrupt() {
 	// Map this UART's peripheral interrupt to a CPU interrupt line via DPORT.
 	switch uart.Bus {
 	case esp.UART0:
-		esp.DPORT.CORE_0_INTR_MAP[esp.IRQ_UART0].Set(cpuInterruptFromUART)
+		esp.DPORT.CORE_0_INTR_MAP[esp.IRQ_UART0].Set(cpuInterruptFromUART0)
 	case esp.UART1:
-		esp.DPORT.CORE_0_INTR_MAP[esp.IRQ_UART1].Set(cpuInterruptFromUART)
+		esp.DPORT.CORE_0_INTR_MAP[esp.IRQ_UART1].Set(cpuInterruptFromUART1)
 	case esp.UART2:
-		esp.DPORT.CORE_0_INTR_MAP[esp.IRQ_UART2].Set(cpuInterruptFromUART)
+		esp.DPORT.CORE_0_INTR_MAP[esp.IRQ_UART2].Set(cpuInterruptFromUART2)
 	}
-
-	// Register the ISR only once (shared across all UARTs on the same CPU int).
-	// Avoid sync.Once here because serial is initialized before a task exists.
-	state := interrupt.Disable()
-	if !uartInterruptConfigured {
-		_ = interrupt.New(cpuInterruptFromUART, handleUARTInterrupt).Enable()
-		uartInterruptConfigured = true
-	}
-	interrupt.Restore(state)
+	uart.interrupt.Enable()
 }
 
-// handleUARTInterrupt is the shared UART interrupt handler. It must be a plain
-// function (not a closure) because interrupt.New is a compiler intrinsic that
-// does not support closures.
-func handleUARTInterrupt(interrupt.Interrupt) {
-	UART0.serveInterrupt()
-	UART1.serveInterrupt()
-	UART2.serveInterrupt()
-}
-
-func (uart *UART) serveInterrupt() {
+func (uart *UART) serveInterrupt(interrupt.Interrupt) {
 	// Check masked interrupt status.
 	interruptFlag := uart.Bus.INT_ST.Get()
 	if (interruptFlag & uartInterrupts) == 0 {
@@ -822,7 +816,7 @@ func (spi *SPI) Transfer(w byte) (byte, error) {
 	spi.Bus.MISO_DLEN.Set(7 << esp.SPI_MISO_DLEN_USR_MISO_DBITLEN_Pos)
 	spi.Bus.MOSI_DLEN.Set(7 << esp.SPI_MOSI_DLEN_USR_MOSI_DBITLEN_Pos)
 
-	spi.Bus.W0.Set(uint32(w))
+	spi.Bus.W[0].Set(uint32(w))
 
 	// Send/receive byte.
 	spi.Bus.CMD.Set(esp.SPI_CMD_USR)
@@ -830,7 +824,7 @@ func (spi *SPI) Transfer(w byte) (byte, error) {
 	}
 
 	// The received byte is stored in W0.
-	return byte(spi.Bus.W0.Get()), nil
+	return byte(spi.Bus.W[0].Get()), nil
 }
 
 // Tx handles read/write operation for SPI interface. Since SPI is a synchronous write/read
@@ -851,13 +845,12 @@ func (spi *SPI) Tx(w, r []byte) error {
 		}
 
 		// Fill tx buffer.
-		transferWords := (*[16]volatile.Register32)(unsafe.Pointer(&spi.Bus.W0))
-		if len(w) >= 64 {
+		if len(w) >= len(spi.Bus.W)*4 {
 			// We can fill the entire 64-byte transfer buffer with data.
 			// This loop is slightly faster than the loop below.
-			for i := 0; i < 16; i++ {
+			for i := 0; i < len(spi.Bus.W); i++ {
 				word := byteorder.LEUint32(w[i*4:])
-				transferWords[i].Set(word)
+				spi.Bus.W[i].Set(word)
 			}
 		} else {
 			// We can't fill the entire transfer buffer, so we need to be a bit
@@ -865,7 +858,7 @@ func (spi *SPI) Tx(w, r []byte) error {
 			// Note that parts of the transfer buffer that aren't used still
 			// need to be set to zero, otherwise we might be transferring
 			// garbage from a previous transmission if w is smaller than r.
-			for i := 0; i < 16; i++ {
+			for i := 0; i < len(spi.Bus.W); i++ {
 				var word uint32
 				if i*4+3 < len(w) {
 					word |= uint32(w[i*4+3]) << 24
@@ -879,7 +872,7 @@ func (spi *SPI) Tx(w, r []byte) error {
 				if i*4+0 < len(w) {
 					word |= uint32(w[i*4+0]) << 0
 				}
-				transferWords[i].Set(word)
+				spi.Bus.W[i].Set(word)
 			}
 		}
 
@@ -896,7 +889,7 @@ func (spi *SPI) Tx(w, r []byte) error {
 			rxSize = len(r)
 		}
 		for i := 0; i < rxSize; i++ {
-			r[i] = byte(transferWords[i/4].Get() >> ((i % 4) * 8))
+			r[i] = byte(spi.Bus.W[i/4].Get() >> ((i % 4) * 8))
 		}
 
 		// Cut off some part of the output buffer so the next iteration we will

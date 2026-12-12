@@ -101,6 +101,68 @@ func stateByteHasMark(stateByte byte) bool {
 	return stateByte&(stateByte>>blocksPerStateByte) != 0
 }
 
+// A state word is a pointer-sized group of state bytes, read with one load.
+const (
+	stateWordBytes      = unsafe.Sizeof(uintptr(0))
+	blocksPerStateWord  = gcBlock(blocksPerStateByte * stateWordBytes)
+	stateWordLowNibbles = ^uintptr(0) / 0xff * blockStateEach
+	stateWordAllTails   = ^uintptr(0) / 0xff * uintptr(blockStateByteAllTails)
+)
+
+// stateWordHasMark reports whether any block in a state word is marked.
+func stateWordHasMark(w uintptr) bool {
+	return w&(w>>blocksPerStateByte)&stateWordLowNibbles != 0
+}
+
+// stateWordBelow returns the state word that holds the blocksPerStateWord
+// blocks just below block b, or nil if those blocks do not fill an aligned
+// word.
+func stateWordBelow(b gcBlock) *uintptr {
+	if stateWordBytes < 4 {
+		return nil
+	}
+	if b < blocksPerStateWord || b%blocksPerStateByte != 0 {
+		return nil
+	}
+	end := uintptr(metadataStart) + uintptr(b)/blocksPerStateByte
+	if end%stateWordBytes != 0 {
+		return nil
+	}
+	return (*uintptr)(unsafe.Pointer(end - stateWordBytes))
+}
+
+// freeStatesBelow frees the blocks just below block b if they hold no marked
+// block, a state word or a state byte at a time. It returns how many blocks it
+// freed, or 0 if it could not take a whole word or byte.
+func freeStatesBelow(b gcBlock) gcBlock {
+	if w := stateWordBelow(b); w != nil && !stateWordHasMark(*w) {
+		memProfileFreeBelow(b, blocksPerStateWord)
+		*w = 0
+		return blocksPerStateWord
+	}
+	if b%blocksPerStateByte == 0 && b > 0 {
+		p := (*uint8)(unsafe.Add(metadataStart, (b-1)/blocksPerStateByte))
+		if !stateByteHasMark(*p) {
+			memProfileFreeBelow(b, blocksPerStateByte)
+			*p = 0
+			return blocksPerStateByte
+		}
+	}
+	return 0
+}
+
+// memProfileFreeBelow records the free of sampled objects in the n blocks
+// below b.
+func memProfileFreeBelow(b, n gcBlock) {
+	if memProfileEnabled && memProfileLive != 0 {
+		for i := b - n; i < b; i++ {
+			if memProfileSampled(i) && i.state() == blockStateHead {
+				memProfileFree(i)
+			}
+		}
+	}
+}
+
 // String returns a human-readable version of the block state, for debugging.
 func (s blockState) String() string {
 	switch s {
@@ -178,9 +240,13 @@ func (b gcBlock) findHead() gcBlock {
 }
 
 // findStart returns the first block of the object whose head is b. Like
-// findHead, it skips a whole state byte of tails at a time.
+// findHead, it skips a whole state word or byte of tails at a time.
 func (b gcBlock) findStart() gcBlock {
 	for b > 0 {
+		if w := stateWordBelow(b); w != nil && *w == stateWordAllTails {
+			b -= blocksPerStateWord
+			continue
+		}
 		prev := b - 1
 		if prev%blocksPerStateByte == blocksPerStateByte-1 && prev.stateByte() == blockStateByteAllTails {
 			b -= blocksPerStateByte
@@ -411,9 +477,12 @@ func initHeap() {
 
 // setHeapEnd is called to expand the heap. The heap can only grow, not shrink.
 // Also, the heap should grow substantially each time otherwise growing the heap
-// will be expensive.
+// will be expensive. The caller holds gcLock, except on unicore targets where
+// it is a no-op.
 func setHeapEnd(newHeapEnd uintptr) {
 	if gcAsserts && newHeapEnd <= heapEnd {
+		// Printing the message can allocate, so do not hold the lock.
+		gcLock.Unlock()
 		runtimeFatal("gc: setHeapEnd didn't grow the heap")
 	}
 
@@ -437,6 +506,7 @@ func setHeapEnd(newHeapEnd uintptr) {
 	// should be used to avoid corruption.
 	// This assert checks whether that's true.
 	if gcAsserts && uintptr(metadataStart) < uintptr(oldMetadataStart)+oldMetadataSize {
+		gcLock.Unlock()
 		runtimeFatal("gc: heap did not grow enough at once")
 	}
 
@@ -511,6 +581,7 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 	// Update the total allocation counters.
 	gcTotalAlloc += uint64(rawSize)
 	gcMallocs++
+	sampled := memProfileEnabled && layout != memProfileTableLayout && memProfileCount(rawSize)
 
 	// Acquire a range of free blocks.
 	var ranGC bool
@@ -522,7 +593,7 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 			break
 		}
 
-		if !ranGC {
+		if !ranGC && gcInhibit == 0 {
 			// Run the collector and try again.
 			freeBytes := runGC()
 			ranGC = true
@@ -558,6 +629,8 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 			free, largest := freeRangeStats(false)
 			print("gc: oom need=", uint(neededBlocks), " free=", uint(free), " largest=", uint(largest), "\n")
 		}
+		// Printing the message can allocate, so do not hold the lock.
+		gcLock.Unlock()
 		runtimeFatal("out of memory")
 	}
 
@@ -584,6 +657,11 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 
 	// Clear the allocation body.
 	memzero(pointer, size)
+
+	if sampled {
+		// The stack walk in memProfileAlloc relies on this direct call.
+		memProfileAlloc(pointer, rawSize)
+	}
 
 	// Return a pointer to this allocation.
 	return pointer
@@ -636,6 +714,9 @@ func free(ptr unsafe.Pointer) {
 		gcLock.Unlock()
 		runtimeFatal("free: invalid pointer")
 	}
+	if memProfileSampled(lastBlock) {
+		memProfileFree(lastBlock)
+	}
 	setBlockStates(firstBlock, lastBlock+1, 0)
 	insertFreeRange(firstBlock.pointer(), uintptr(lastBlock-firstBlock+1))
 	gcLock.Unlock()
@@ -650,6 +731,9 @@ func freeTaskStack(addr uintptr) {
 		runtimeFatal("gc: freeing pointer inside allocation")
 	}
 	lastBlock := firstBlock.findHead()
+	if memProfileSampled(lastBlock) {
+		memProfileFree(lastBlock)
+	}
 	setBlockStates(firstBlock, lastBlock+1, 0)
 	insertFreeRange(ptr, uintptr(lastBlock-firstBlock+1))
 	gcLock.Unlock()
@@ -721,6 +805,7 @@ func runGC() (freeBytes uintptr) {
 	// finalizers. This runs while the world is still stopped, after marking is
 	// complete and before sweep frees anything.
 	scanFinalizers()
+	scanCleanups()
 
 	// If we're using threads, resume all other threads before starting the
 	// sweep.
@@ -729,6 +814,10 @@ func runGC() (freeBytes uintptr) {
 	// Sweep phase: free all non-marked objects and unmark marked objects for
 	// the next collection cycle. This also rebuilds the free ranges list.
 	freeBytes = sweep()
+
+	if memProfileEnabled {
+		memProfileFlush()
+	}
 
 	if gcDebugVerbose {
 		dumpHeap()
@@ -926,22 +1015,21 @@ func sweep() uintptr {
 	var freeBlocks uintptr
 	for {
 		// Scan backwards until we find a marked head.
-		// Free the blocks as we go, a whole state byte at a time if it holds
-		// no marked block.
+		// Free the blocks as we go, a whole state word or byte at a time if it
+		// holds no marked block.
 		freeEnd := block
 		for block > 0 {
-			if block%blocksPerStateByte == 0 {
-				p := (*uint8)(unsafe.Add(metadataStart, (block-1)/blocksPerStateByte))
-				if !stateByteHasMark(*p) {
-					*p = 0
-					block -= blocksPerStateByte
-					continue
-				}
+			if freed := freeStatesBelow(block); freed != 0 {
+				block -= freed
+				continue
 			}
 			if (block - 1).state() == blockStateMark {
 				break
 			}
 			block--
+			if memProfileSampled(block) && block.state() == blockStateHead {
+				memProfileFree(block)
+			}
 			block.free()
 		}
 

@@ -12,6 +12,7 @@ import (
 	"iter"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"tinygo.org/x/go-llvm"
@@ -185,9 +186,29 @@ func CreateTemporaryAlloca(builder llvm.Builder, mod llvm.Module, t llvm.Type, n
 	defer targetData.Dispose()
 	alloca = CreateEntryBlockAlloca(builder, t, name)
 	size = llvm.ConstInt(ctx.Int64Type(), targetData.TypeAllocSize(t), false)
-	fnType, fn := getLifetimeStartFunc(mod)
-	builder.CreateCall(fnType, fn, lifetimeCallArgs(size, alloca), "")
+	EmitLifetimeStart(builder, mod, alloca, size)
 	return
+}
+
+// GetMemsetFunc returns the llvm.memset intrinsic for uintptrType lengths,
+// declaring it first if needed.
+func GetMemsetFunc(mod llvm.Module, uintptrType llvm.Type) llvm.Value {
+	fnName := "llvm.memset.p0.i" + strconv.Itoa(uintptrType.IntTypeWidth())
+	fn := mod.NamedFunction(fnName)
+	if fn.IsNil() {
+		ctx := mod.Context()
+		ptrType := llvm.PointerType(ctx.Int8Type(), 0)
+		fnType := llvm.FunctionType(ctx.VoidType(), []llvm.Type{ptrType, ctx.Int8Type(), uintptrType, ctx.Int1Type()}, false)
+		fn = llvm.AddFunction(mod, fnName, fnType)
+	}
+	return fn
+}
+
+// EmitLifetimeStart signals the start of an (alloca) lifetime by calling the
+// llvm.lifetime.start intrinsic.
+func EmitLifetimeStart(builder llvm.Builder, mod llvm.Module, ptr, size llvm.Value) {
+	fnType, fn := getLifetimeStartFunc(mod)
+	builder.CreateCall(fnType, fn, lifetimeCallArgs(size, ptr), "")
 }
 
 // EmitLifetimeEnd signals the end of an (alloca) lifetime by calling the
@@ -273,6 +294,11 @@ func AppendToGlobal(mod llvm.Module, globalName string, values ...llvm.Value) {
 	used := llvm.AddGlobal(mod, usedInitializer.Type(), globalName)
 	used.SetInitializer(usedInitializer)
 	used.SetLinkage(llvm.AppendingLinkage)
+	if globalName == "llvm.used" || globalName == "llvm.compiler.used" {
+		// Clang and LLVM appendToUsed put these in llvm.metadata. LinkModules
+		// rejects appending globals whose sections differ.
+		used.SetSection("llvm.metadata")
+	}
 }
 
 // RemoveFromGlobal removes values matching the predicate from an appending
@@ -403,3 +429,7 @@ func ByteOrder(target string) binary.ByteOrder {
 // never through ones marked readonly. LLVM ignores it. The transform passes
 // use it where LLVM cannot infer this, for example across indirect calls.
 const WritesArgsOnlyAttrName = "tinygo-writes-args-only"
+
+// NoHeapAttrName is a string function attribute set by the compiler on
+// functions with the //go:noheap pragma. LLVM ignores it.
+const NoHeapAttrName = "tinygo-noheap"

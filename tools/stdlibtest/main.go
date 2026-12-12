@@ -225,6 +225,35 @@ func (p packagePlan) flags() []string {
 	return flags
 }
 
+type testFilters struct {
+	run   string
+	skips []string
+}
+
+// splitTestFilters removes -run and -skip from the TinyGo flags, so they can
+// be merged with the filters of each package's rules instead of replaced by them.
+func splitTestFilters(args []string) ([]string, testFilters) {
+	var rest []string
+	var filters testFilters
+	for i := 0; i < len(args); i++ {
+		name, value, hasValue := strings.Cut(strings.TrimLeft(args[i], "-"), "=")
+		if !strings.HasPrefix(args[i], "-") || (name != "run" && name != "skip") {
+			rest = append(rest, args[i])
+			continue
+		}
+		if !hasValue && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		if name == "run" {
+			filters.run = value
+		} else if value != "" {
+			filters.skips = append(filters.skips, value)
+		}
+	}
+	return rest, filters
+}
+
 func output(cmd *exec.Cmd) ([]byte, error) {
 	cmd.Stderr = os.Stderr
 	data, err := cmd.Output()
@@ -372,9 +401,9 @@ const (
 )
 
 type options struct {
-	mode, goos, goarch, match           string
-	plan, packages, bench, json, report bool
-	shard, shardCount                   int
+	mode, goos, goarch, match                     string
+	plan, packages, bench, json, report, failfast bool
+	shard, shardCount                             int
 }
 
 func (opts options) environment() []string {
@@ -488,6 +517,7 @@ func run(goTool, tinygo string, extra []string, opts options) error {
 	if err != nil {
 		return err
 	}
+	extra, filters := splitTestFilters(extra)
 	var defaults []string
 	var commands [][]string
 	selected := 0
@@ -510,20 +540,30 @@ func run(goTool, tinygo string, extra []string, opts options) error {
 			}
 			continue
 		}
-		flags := plan.flags()
-		if len(flags) != 0 || opts.json {
-			commands = append(commands, append(flags, name))
-		} else {
+		if len(plan.flags()) == 0 && !opts.json {
 			defaults = append(defaults, name)
+			continue
 		}
+		if filters.run != "" && plan.run != "" {
+			fmt.Fprintf(os.Stderr, "skipping %s: rules.go %v only runs %q\n", name, plan.lines, plan.run)
+			selected--
+			continue
+		}
+		plan.skips = append(slices.Clone(plan.skips), filters.skips...)
+		if filters.run != "" {
+			plan.run = filters.run
+		}
+		commands = append(commands, append(plan.flags(), name))
 	}
 	if len(defaults) != 0 {
-		commands = append([][]string{defaults}, commands...)
+		filtered := packagePlan{skips: filters.skips, run: filters.run}
+		commands = append([][]string{append(filtered.flags(), defaults...)}, commands...)
 	}
 	if selected == 0 {
 		return errors.New("no standard library test packages selected")
 	}
 	var failures []error
+	var summary failureSummary
 	for _, command := range commands {
 		args := append(append([]string{"test"}, extra...), command...)
 		if opts.bench {
@@ -549,15 +589,25 @@ func run(goTool, tinygo string, extra []string, opts options) error {
 		}
 		cmd := exec.Command(executable, args...)
 		cmd.Env = env
-		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		if err := cmd.Run(); err != nil {
-			err = fmt.Errorf("%s: %w", cmd, err)
-			if !opts.json {
-				return err
+		if opts.json {
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		} else {
+			// One writer keeps stdout and stderr lines in order for the summary.
+			out := summary.writer(os.Stdout)
+			cmd.Stdout, cmd.Stderr = out, out
+		}
+		err := cmd.Run()
+		if !opts.json {
+			summary.finish(command, err)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", cmd, err))
+			if opts.failfast {
+				break
 			}
-			failures = append(failures, err)
 		}
 	}
+	summary.print(os.Stderr)
 	return errors.Join(failures...)
 }
 
@@ -569,6 +619,7 @@ func main() {
 	flag.BoolVar(&opts.bench, "bench", false, "run benchmarks")
 	flag.BoolVar(&opts.json, "json", false, "emit test2json events")
 	flag.BoolVar(&opts.report, "report", false, "report tested packages across platforms")
+	flag.BoolVar(&opts.failfast, "failfast", false, "stop after the first failed test command")
 	flag.StringVar(&opts.match, "match", "", "restrict selected packages by regular expression")
 	flag.StringVar(&shard, "shard", "1/1", "run one shard of selected packages (index/count, starting at 1)")
 	flag.StringVar(&opts.mode, "mode", modeFull, "suite mode: full, fast or slow")

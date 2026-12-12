@@ -12,6 +12,7 @@ func rulesFor(target targetInfo, opts options, hostOS string) ruleSet {
 	qemu := baremetal && hasTag("virt") && hasTag("qemu")
 	wasip1 := target.GOOS == "wasip1"
 	wasip2 := hasTag("wasip2")
+	wasip3 := hasTag("wasip3")
 	hosted := !wasm && !baremetal
 	linux := hosted && target.GOOS == "linux"
 	darwin := hosted && target.GOOS == "darwin"
@@ -56,8 +57,20 @@ func rulesFor(target targetInfo, opts options, hostOS string) ruleSet {
 	r.skipPackage("log")
 	r.skipPackage("log/slog")
 	r.skipPackage("testing/slogtest")
-	// Signal tests need signal_ignored and runtime_doAllThreadsSyscall.
-	r.skipPackage("os/signal")
+	// Unix signal runtime support is enabled for Linux stdlib tests.
+	if !linux {
+		r.skipPackage("os/signal")
+	} else {
+		// TestStop and TestNohup expect Go's default SIGUSR1 handler to ignore
+		// uncaught SIGUSR1; TestSignalTrace needs runtime/trace;
+		// TestTerminalSignal needs SysProcAttr.Setctty.
+		r.skipTests("os/signal",
+			"TestStop",
+			"TestNohup",
+			"TestSignalTrace",
+			"TestTerminalSignal",
+		)
+	}
 	// The plugin test programs fail to link libdl.
 	r.skipPackage("plugin")
 	// Conservative stack scanning keeps test pointers live across runtime.GC.
@@ -154,7 +167,7 @@ func rulesFor(target targetInfo, opts options, hostOS string) ruleSet {
 	if !hosted && !wasi {
 		r.skipPackage("internal/testenv")
 	}
-	if !linux && !darwin && !wasi {
+	if !hosted && !wasi {
 		r.skipPackage("internal/xcoff")
 	}
 	if (!hosted && !wasi) || (hostOS == "windows" && wasi) {
@@ -241,14 +254,11 @@ func rulesFor(target targetInfo, opts options, hostOS string) ruleSet {
 			r.skipPackage("strings")
 		}
 		r.skipPackage("crypto/mldsa")
-		if !wasi {
+		if !wasi && !windows {
 			r.skipPackage("debug/dwarf")
 		}
 		if !windows && !wasi {
 			r.skipPackage("debug/elf")
-		}
-		if windows {
-			r.skipPackage("debug/pe")
 		}
 		r.skipPackage("go/parser")
 		r.skipPackage("net")
@@ -258,18 +268,18 @@ func rulesFor(target targetInfo, opts options, hostOS string) ruleSet {
 		}
 		r.skipPackage("path/filepath")
 
-		if !wasi {
-			// Windows File.ReadAt is a stub.
-			r.skipPackage("archive/zip")
+		if !windows && !wasi {
 			r.skipPackage("debug/plan9obj")
 		}
 		r.skipPackage("time") // Takes more than 25 minutes on Windows.
 	}
-
-	if windows {
-		r.skipPackage("debug/elf")
-		r.skipPackage("mime/multipart") // File.ReadAt is a stub.
+	if !linux && !darwin && !windows && !wasi {
+		r.skipPackage("archive/zip")
 	}
+	if windows && !opts.bench {
+		r.short("archive/zip")
+	}
+
 	if !hosted && !wasi {
 		r.skipPackage("mime/multipart")
 	}
@@ -387,8 +397,9 @@ func rulesFor(target targetInfo, opts options, hostOS string) ruleSet {
 	}
 
 	// Go 1.27 hash boundary tests need mmap and mprotect on targets reporting
-	// GOOS=linux, including WASIp2 and QEMU. See tinygo-org/tinygo#5593.
-	if baremetal || wasip2 {
+	// GOOS=linux, including WASIp2 and QEMU. WASIp3 skips them too.
+	// See tinygo-org/tinygo#5593.
+	if baremetal || wasip2 || wasip3 {
 		r.skipPackage("crypto/hmac")
 		r.skipPackage("crypto/md5")
 		r.skipPackage("crypto/sha1")
@@ -413,8 +424,11 @@ func rulesFor(target targetInfo, opts options, hostOS string) ruleSet {
 	if opts.bench || (opts.mode != modeFull && !wasi) {
 		r.skipPackage("io/fs")
 	}
-	if !opts.bench && (wasip1 || (wasip2 && opts.mode == modeFast)) {
+	if !opts.bench && (wasip1 || ((wasip2 || wasip3) && opts.mode == modeFast)) {
 		r.includePackage("./tests/runtime_wasi")
+	}
+	if hosted && !opts.bench {
+		r.includePackage("machine")
 	}
 
 	// Windows runs only the JSON synctest marshal test, in the full suite.
@@ -605,13 +619,25 @@ func rulesFor(target targetInfo, opts options, hostOS string) ruleSet {
 		r.skipTests("internal/singleflight", "TestDoAndForgetUnsharedRace")
 		r.skipTests("time", "TestStopResult", "TestResetResult", "TestLongAdjustTimers")
 		r.skipTest("time", `^TestZeroTimer$/^impl=(func|cache)$`)
+		// Thousands of parallel subtests, one thread each.
+		r.skipTests("crypto/ecdh", "TestSecpECDHWycheproof", "TestSecpECDHSPKIWycheproof", "TestX25519ECDHWycheproof")
+		r.skipTests("crypto/ecdsa", "TestECDSAWycheproof")
 	}
 	// This test can exhaust Boehm's mark stack or Darwin's thread limit.
 	if hasTag("gc.boehm") || darwin {
 		r.skipTests("internal/synctest", "TestWaitGroupManyBubbles")
 	}
-	// Concurrent FuncOf and StructOf creation times out.
-	r.skipTests("internal/synctest", "TestReflectFuncOf")
+	blockGC := hasTag("gc.precise") || hasTag("gc.conservative")
+	// The block GCs stop with out of memory instead of failing these huge allocations.
+	if hosted && blockGC {
+		r.skipTests("crypto/sha3", "TestCSHAKELargeS")
+		r.skipTests("image/png", "TestDimensionOverflow")
+	}
+	// These allocation counts are higher with the block GCs on macOS.
+	if darwin && blockGC {
+		r.skipTests("encoding/json", "TestUnmarshalRepeatedErrorAllocs")
+		r.skipTests("internal/mediatype", "TestAllocs")
+	}
 	// Bubble ownership checks start subprocesses.
 	if !linux {
 		r.skipTests("internal/synctest",
@@ -642,13 +668,15 @@ func rulesFor(target targetInfo, opts options, hostOS string) ruleSet {
 		r.skipTests("html/template", "TestMaxExecDepth")
 		r.skipTests("text/template", "TestMaxExecDepth")
 	}
-	// The ZIP filesystem needs File.ReadAt, a stub on Windows.
-	if windows {
-		r.skipTests("html/template", "TestParseZipFS")
-	}
 	// The Windows host volume mounted as the WASI root lacks /dev/null.
-	if hostOS == "windows" && (wasip1 || wasip2) {
+	if hostOS == "windows" && (wasip1 || wasip2 || wasip3) {
 		r.skipTests("html/template", "TestEmptyTemplateHTML")
+	}
+	if windows {
+		// TestBSSHasZeros invokes gcc through os/exec, unimplemented on Windows.
+		r.skipTests("debug/pe", "TestBSSHasZeros")
+		// TestWalkDir needs File.Chdir, a stub in src/os/file_windows.go.
+		r.skipTests("io/fs", "TestWalkDir")
 	}
 
 	return r

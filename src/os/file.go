@@ -99,6 +99,7 @@ func OpenFile(name string, flag int, perm FileMode) (*File, error) {
 	}
 	f := NewFile(handle, name)
 	f.appendMode = (flag & O_APPEND) != 0
+	f.setOpenDir()
 	return f, nil
 }
 
@@ -141,7 +142,8 @@ func (f *File) ReadAt(b []byte, offset int64) (n int, err error) {
 	}
 
 	for len(b) > 0 {
-		m, e := f.handle.ReadAt(b, offset)
+		m, e := fixCount(f.handle.ReadAt(b, offset))
+		n += m
 		if e != nil {
 			// TODO: want to always wrap, like upstream, but TestReadAtEOF compares against exactly io.EOF?
 			if e != io.EOF {
@@ -151,7 +153,6 @@ func (f *File) ReadAt(b []byte, offset int64) (n int, err error) {
 			}
 			break
 		}
-		n += m
 		b = b[m:]
 		offset += int64(m)
 	}
@@ -246,7 +247,7 @@ func (f *File) Seek(offset int64, whence int) (ret int64, err error) {
 	if f.handle == nil {
 		err = ErrClosed
 	} else {
-		ret, err = f.handle.Seek(offset, whence)
+		ret, err = f.seek(offset, whence)
 	}
 	if err != nil {
 		err = &PathError{Op: "seek", Path: f.name, Err: err}

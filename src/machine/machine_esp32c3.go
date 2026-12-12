@@ -4,15 +4,15 @@ package machine
 
 import (
 	"device/esp"
-	"device/riscv"
-	"errors"
 	"runtime/interrupt"
 	"runtime/volatile"
 	"sync"
-	"unsafe"
 )
 
 const deviceName = esp.Device
+
+// The app image header is at the start of flash.
+const flashImageOffset = 0
 const maxPin = 22
 const cpuInterruptFromPin = 6
 
@@ -136,28 +136,23 @@ func (p Pin) configure(config PinConfig, signal uint32) {
 // outFunc returns the FUNCx_OUT_SEL_CFG register used for configuring the
 // output function selection.
 func (p Pin) outFunc() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.FUNC0_OUT_SEL_CFG), uintptr(p)*4))
+	return &esp.GPIO.FUNC_OUT_SEL_CFG[p]
 }
 
 func (p Pin) pinReg() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.PIN0), uintptr(p)*4))
+	return &esp.GPIO.PIN[p]
 }
 
 // inFunc returns the FUNCy_IN_SEL_CFG register used for configuring the input
 // function selection.
 func inFunc(signal uint32) *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.FUNC0_IN_SEL_CFG), uintptr(signal)*4))
+	return &esp.GPIO.FUNC_IN_SEL_CFG[signal]
 }
 
 // mux returns the I/O mux configuration register corresponding to the given
 // GPIO pin.
 func (p Pin) mux() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.IO_MUX.GPIO0), uintptr(p)*4))
-}
-
-// pin returns the PIN register corresponding to the given GPIO pin.
-func (p Pin) pin() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.PIN0), uintptr(p)*4))
+	return &esp.IO_MUX.GPIO[p]
 }
 
 // Set the pin to high or low.
@@ -220,7 +215,7 @@ func (p Pin) SetInterrupt(change PinChange, callback func(Pin)) (err error) {
 
 	if callback == nil {
 		// Disable this pin interrupt
-		p.pin().ClearBits(esp.GPIO_PIN_INT_TYPE_Msk | esp.GPIO_PIN_INT_ENA_Msk)
+		p.pinReg().ClearBits(esp.GPIO_PIN_INT_TYPE_Msk | esp.GPIO_PIN_INT_ENA_Msk)
 
 		if pinCallbacks[p] != nil {
 			pinCallbacks[p] = nil
@@ -243,8 +238,8 @@ func (p Pin) SetInterrupt(change PinChange, callback func(Pin)) (err error) {
 		return err
 	}
 
-	p.pin().Set(
-		(p.pin().Get() & ^uint32(esp.GPIO_PIN_INT_TYPE_Msk|esp.GPIO_PIN_INT_ENA_Msk)) |
+	p.pinReg().Set(
+		(p.pinReg().Get() & ^uint32(esp.GPIO_PIN_INT_TYPE_Msk|esp.GPIO_PIN_INT_ENA_Msk)) |
 			uint32(change)<<esp.GPIO_PIN_INT_TYPE_Pos | uint32(1)<<esp.GPIO_PIN_INT_ENA_Pos)
 
 	return nil
@@ -269,33 +264,7 @@ func setupPinInterrupt() error {
 	}).Enable()
 }
 
-func init() {
-	UART0.interrupt = interrupt.New(cpuInterruptFromUART0, _UART0.serveInterrupt)
-	UART1.interrupt = interrupt.New(cpuInterruptFromUART1, _UART1.serveInterrupt)
-}
-
-var (
-	DefaultUART = UART0
-
-	UART0  = &_UART0
-	_UART0 = UART{Bus: esp.UART0, Buffer: NewRingBuffer()}
-	UART1  = &_UART1
-	_UART1 = UART{Bus: esp.UART1, Buffer: NewRingBuffer()}
-
-	errSamePins         = errors.New("UART: invalid pin combination")
-	errWrongUART        = errors.New("UART: unsupported UARTn")
-	errWrongBitSize     = errors.New("UART: invalid data size")
-	errWrongStopBitSize = errors.New("UART: invalid bit size")
-)
-
 const uartClockFreq = 80_000_000 // APB_CLK, SCLK_SEL 1. See ESP-IDF hal/esp32c3/include/hal/uart_ll.h uart_ll_set_sclk.
-
-type registerSet struct {
-	cpuInterrupt     uint32
-	interruptMapReg  *volatile.Register32
-	uartClockBitMask uint32
-	gpioMatrixSignal uint32
-}
 
 const (
 	cpuInterruptFromUART0 = 7
@@ -308,6 +277,8 @@ func busFor(bus *esp.UART_Type) registerSet {
 		return registerSet{
 			cpuInterrupt:     cpuInterruptFromUART0,
 			interruptMapReg:  &esp.INTERRUPT_CORE0.CORE_0_INTR_MAP[esp.IRQ_UART0],
+			clockReg:         &esp.SYSTEM.PERIP_CLK_EN0,
+			resetReg:         &esp.SYSTEM.PERIP_RST_EN0,
 			uartClockBitMask: esp.SYSTEM_PERIP_CLK_EN0_UART_CLK_EN,
 			gpioMatrixSignal: 6,
 		}
@@ -315,6 +286,8 @@ func busFor(bus *esp.UART_Type) registerSet {
 		return registerSet{
 			cpuInterrupt:     cpuInterruptFromUART1,
 			interruptMapReg:  &esp.INTERRUPT_CORE0.CORE_0_INTR_MAP[esp.IRQ_UART1],
+			clockReg:         &esp.SYSTEM.PERIP_CLK_EN0,
+			resetReg:         &esp.SYSTEM.PERIP_RST_EN0,
 			uartClockBitMask: esp.SYSTEM_PERIP_CLK_EN0_UART1_CLK_EN,
 			gpioMatrixSignal: 9,
 		}
@@ -323,110 +296,7 @@ func busFor(bus *esp.UART_Type) registerSet {
 	}
 }
 
-func (uart *UART) configure(config UARTConfig, regs registerSet) error {
-	// - disable TX/RX clock to make sure the UART transmitter or receiver is not at work during configuration
-	uart.Bus.SetCLK_CONF_TX_SCLK_EN(0)
-	uart.Bus.SetCLK_CONF_RX_SCLK_EN(0)
-
-	// Configure static registers (Ref: Configuring URATn Communication)
-
-	// - default clock source: 1=APB_CLK, 2=FOSC_CLK, 3=XTAL_CLK
-	uart.Bus.SetCLK_CONF_SCLK_SEL(1)
-	// reset divisor of the divider via UART_SCLK_DIV_NUM, UART_SCLK_DIV_A, and UART_SCLK_DIV_B
-	uart.Bus.SetCLK_CONF_SCLK_DIV_NUM(0)
-	uart.Bus.SetCLK_CONF_SCLK_DIV_A(0)
-	uart.Bus.SetCLK_CONF_SCLK_DIV_B(0)
-
-	// - the baud rate
-	uart.SetBaudRate(config.BaudRate)
-	// - the data format
-	uart.setFormat(defaultDataBits, defaultStopBit, defaultParity)
-	// - set UART mode
-	uart.Bus.SetRS485_CONF_RS485_EN(0)
-	uart.Bus.SetRS485_CONF_RS485TX_RX_EN(0)
-	uart.Bus.SetRS485_CONF_RS485RXBY_TX_EN(0)
-	uart.Bus.SetCONF0_IRDA_EN(0)
-	// - disable hw-flow control
-	uart.Bus.SetCONF0_TX_FLOW_EN(0)
-	uart.Bus.SetCONF1_RX_FLOW_EN(0)
-
-	// synchronize values into Core Clock
-	uart.Bus.SetID_REG_UPDATE(1)
-
-	uart.setupPins(config, regs)
-	uart.configureInterrupt(regs)
-	uart.enableTransmitter()
-	uart.enableReceiver()
-
-	// Start TX/RX
-	uart.Bus.SetCLK_CONF_TX_SCLK_EN(1)
-	uart.Bus.SetCLK_CONF_RX_SCLK_EN(1)
-	return nil
-}
-
-// uartSync does nothing. The C3 configuration registers do not need a sync.
-// See ESP-IDF hal/esp32c3/include/hal/uart_ll.h uart_ll_set_data_bit_num.
-func uartSync(bus *esp.UART_Type) {}
-
-func (uart *UART) setFormat(dataBits, stopBits int, parity UARTParity) {
-	// - data length
-	uart.Bus.SetCONF0_BIT_NUM(uint32(dataBits - 5))
-	// - stop bit
-	uart.Bus.SetCONF0_STOP_BIT_NUM(uint32(stopBits))
-	// - parity check
-	switch parity {
-	case ParityNone:
-		uart.Bus.SetCONF0_PARITY_EN(0)
-	case ParityEven:
-		uart.Bus.SetCONF0_PARITY_EN(1)
-		uart.Bus.SetCONF0_PARITY(0)
-	case ParityOdd:
-		uart.Bus.SetCONF0_PARITY_EN(1)
-		uart.Bus.SetCONF0_PARITY(1)
-	}
-}
-
-func initUARTClock(bus *esp.UART_Type, regs registerSet) {
-	uartClock := &esp.SYSTEM.PERIP_CLK_EN0
-	uartClockReset := &esp.SYSTEM.PERIP_RST_EN0
-
-	// Initialize/reset URATn (Ref: Initializing URATn)
-	// - enable the clock for UART RAM
-	uartClock.SetBits(esp.SYSTEM_PERIP_CLK_EN0_UART_MEM_CLK_EN)
-	// - enable APB_CLK for UARTn
-	uartClock.SetBits(regs.uartClockBitMask)
-	// - reset sequence
-	uartClockReset.ClearBits(regs.uartClockBitMask)
-	bus.SetCLK_CONF_RST_CORE(1)
-	uartClockReset.SetBits(regs.uartClockBitMask)
-	uartClockReset.ClearBits(regs.uartClockBitMask)
-	bus.SetCLK_CONF_RST_CORE(0)
-	// synchronize core register
-	bus.SetID_REG_UPDATE(0)
-	// enable RTC clock
-	esp.RTC_CNTL.SetCLK_CONF_DIG_CLK8M_EN(1)
-	// wait for Core Clock to ready for configuration
-	for bus.GetID_REG_UPDATE() > 0 {
-		riscv.Asm("nop")
-	}
-}
-
-func (uart *UART) SetBaudRate(baudRate uint32) {
-	clk_div, sclk_div := uartDividers(baudRate)
-	uart.Bus.SetCLKDIV(clk_div >> 4)
-	uart.Bus.SetCLKDIV_FRAG(clk_div & 0xf)
-	uart.Bus.SetCLK_CONF_SCLK_DIV_NUM(sclk_div - 1)
-}
-
 func uartEnableTX(pin Pin) {}
-
-func uartSetTXFIFORST(bus *esp.UART_Type, value uint32) {
-	bus.SetCONF0_TXFIFO_RST(value)
-}
-
-func uartSetRXFIFORST(bus *esp.UART_Type, value uint32) {
-	bus.SetCONF0_RXFIFO_RST(value)
-}
 
 // GetRNG returns 32-bit random numbers using the ESP32-C3 true random number generator,
 // Random numbers are generated based on the thermal noise in the system and the

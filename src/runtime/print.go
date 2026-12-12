@@ -8,7 +8,6 @@ type stringer interface {
 	String() string
 }
 
-//go:nobounds
 func printstring(s string) {
 	for i := 0; i < len(s); i++ {
 		putchar(s[i])
@@ -284,9 +283,6 @@ func printspace() {
 }
 
 func printnl() {
-	if baremetal {
-		putchar('\r')
-	}
 	putchar('\n')
 }
 

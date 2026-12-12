@@ -8,7 +8,6 @@ package runtime
 import (
 	"device/esp"
 	"device/xtensa"
-	"runtime/volatile"
 	"unsafe"
 )
 
@@ -228,9 +227,8 @@ func psramSPI1Init() {
 
 //go:section .iram.psram
 func psramClearBuffer() {
-	w := uintptr(unsafe.Pointer(&esp.SPI1.W0))
-	for i := uintptr(0); i < 16; i++ {
-		volatile.StoreUint32((*uint32)(unsafe.Pointer(w+i*4)), 0)
+	for i := range esp.SPI1.W {
+		esp.SPI1.W[i].Set(0)
 	}
 }
 
@@ -266,8 +264,8 @@ func psramPins() {
 	esp.SPI0.SetUSER1_USR_DUMMY_CYCLELEN(flashWait + matrixWait)
 	romSPIClock(1, 0)
 	romSPIClock(1, 1)
-	ioMuxDrive(&esp.IO_MUX.GPIO6, 3)
-	ioMuxDrive(&esp.IO_MUX.GPIO17, 3)
+	esp.IO_MUX.GPIO6.ReplaceBits(3, esp.IO_MUX_GPIO16_FUN_DRV_Msk>>esp.IO_MUX_GPIO16_FUN_DRV_Pos, esp.IO_MUX_GPIO16_FUN_DRV_Pos)
+	esp.IO_MUX.GPIO17.ReplaceBits(3, esp.IO_MUX_GPIO16_FUN_DRV_Msk>>esp.IO_MUX_GPIO16_FUN_DRV_Pos, esp.IO_MUX_GPIO16_FUN_DRV_Pos)
 	esp.SPI0.SetUSER_USR_DUMMY(1)
 
 	romMatrixOut(flashCSPin, sigSPICS0, 0, 0)
@@ -282,29 +280,14 @@ func psramPins() {
 	romMatrixIn(spiHDPin, sigSPIHD, 0)
 
 	// Flash clock from the IO MUX (function 1), the rest through the GPIO matrix (function 2).
-	ioMuxFunction(&esp.IO_MUX.GPIO6, 1)
-	ioMuxFunction(&esp.IO_MUX.GPIO11, 2)
-	ioMuxFunction(&esp.IO_MUX.GPIO16, 2)
-	ioMuxFunction(&esp.IO_MUX.GPIO17, 2)
-	ioMuxFunction(&esp.IO_MUX.GPIO7, 2)
-	ioMuxFunction(&esp.IO_MUX.GPIO8, 2)
-	ioMuxFunction(&esp.IO_MUX.GPIO9, 2)
-	ioMuxFunction(&esp.IO_MUX.GPIO10, 2)
-}
-
-// ioMuxFunction and ioMuxDrive use volatile.LoadUint32 and StoreUint32. In a test
-// build Register32.Get and Set were not inlined here, so they ran from flash.
-//
-//go:section .iram.psram
-func ioMuxFunction(reg *volatile.Register32, function uint32) {
-	v := volatile.LoadUint32(&reg.Reg)&^esp.IO_MUX_GPIO16_MCU_SEL_Msk | function<<esp.IO_MUX_GPIO16_MCU_SEL_Pos
-	volatile.StoreUint32(&reg.Reg, v)
-}
-
-//go:section .iram.psram
-func ioMuxDrive(reg *volatile.Register32, drive uint32) {
-	v := volatile.LoadUint32(&reg.Reg)&^esp.IO_MUX_GPIO16_FUN_DRV_Msk | drive<<esp.IO_MUX_GPIO16_FUN_DRV_Pos
-	volatile.StoreUint32(&reg.Reg, v)
+	esp.IO_MUX.GPIO6.ReplaceBits(1, esp.IO_MUX_GPIO16_MCU_SEL_Msk>>esp.IO_MUX_GPIO16_MCU_SEL_Pos, esp.IO_MUX_GPIO16_MCU_SEL_Pos)
+	esp.IO_MUX.GPIO11.ReplaceBits(2, esp.IO_MUX_GPIO16_MCU_SEL_Msk>>esp.IO_MUX_GPIO16_MCU_SEL_Pos, esp.IO_MUX_GPIO16_MCU_SEL_Pos)
+	esp.IO_MUX.GPIO16.ReplaceBits(2, esp.IO_MUX_GPIO16_MCU_SEL_Msk>>esp.IO_MUX_GPIO16_MCU_SEL_Pos, esp.IO_MUX_GPIO16_MCU_SEL_Pos)
+	esp.IO_MUX.GPIO17.ReplaceBits(2, esp.IO_MUX_GPIO16_MCU_SEL_Msk>>esp.IO_MUX_GPIO16_MCU_SEL_Pos, esp.IO_MUX_GPIO16_MCU_SEL_Pos)
+	esp.IO_MUX.GPIO7.ReplaceBits(2, esp.IO_MUX_GPIO16_MCU_SEL_Msk>>esp.IO_MUX_GPIO16_MCU_SEL_Pos, esp.IO_MUX_GPIO16_MCU_SEL_Pos)
+	esp.IO_MUX.GPIO8.ReplaceBits(2, esp.IO_MUX_GPIO16_MCU_SEL_Msk>>esp.IO_MUX_GPIO16_MCU_SEL_Pos, esp.IO_MUX_GPIO16_MCU_SEL_Pos)
+	esp.IO_MUX.GPIO9.ReplaceBits(2, esp.IO_MUX_GPIO16_MCU_SEL_Msk>>esp.IO_MUX_GPIO16_MCU_SEL_Pos, esp.IO_MUX_GPIO16_MCU_SEL_Pos)
+	esp.IO_MUX.GPIO10.ReplaceBits(2, esp.IO_MUX_GPIO16_MCU_SEL_Msk>>esp.IO_MUX_GPIO16_MCU_SEL_Pos, esp.IO_MUX_GPIO16_MCU_SEL_Pos)
 }
 
 // psramCacheInit sets the PSRAM read and write commands of the cache.
@@ -363,7 +346,7 @@ func psramCommand(c *psramCmd) (uint32, uint32) {
 	spi.ADDR.Set(c.addr)
 	spi.SetUSER_USR_MOSI(onIf(c.txBits))
 	spi.SetMOSI_DLEN_USR_MOSI_DBITLEN(minusOne(c.txBits))
-	spi.W0.Set(c.tx)
+	spi.W[0].Set(c.tx)
 	spi.SetUSER_USR_MISO(onIf(c.rxBits))
 	spi.SetMISO_DLEN_USR_MISO_DBITLEN(minusOne(c.rxBits))
 	spi.SetUSER_USR_DUMMY(onIf(c.waitBits))
@@ -395,7 +378,7 @@ func psramCommand(c *psramCmd) (uint32, uint32) {
 	spi.SetPIN_CS1_DIS(1)
 	spi.SetPIN_CS0_DIS(0)
 
-	w0, w1 := spi.W0.Get(), spi.W1.Get()
+	w0, w1 := spi.W[0].Get(), spi.W[1].Get()
 	spi.USER.Set(user)
 	spi.USER1.Set(user1)
 	spi.USER2.Set(user2)

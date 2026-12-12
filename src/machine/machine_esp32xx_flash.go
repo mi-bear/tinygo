@@ -1,4 +1,4 @@
-//go:build esp32c3 || esp32c6 || esp32s3
+//go:build esp32c3 || esp32c5 || esp32c6 || esp32s3
 
 package machine
 
@@ -119,7 +119,7 @@ func setFlashSize() {
 	}
 	flashSizeSet = true
 	var header uint32
-	if C.esp_rom_spiflash_read(0, (*C.uint32_t)(unsafe.Pointer(&header)), 4) != 0 {
+	if C.esp_rom_spiflash_read(flashImageOffset, (*C.uint32_t)(unsafe.Pointer(&header)), 4) != 0 {
 		return
 	}
 	// The upper nibble of byte 3 is the flash size, 0 is 1 MB.

@@ -1,4 +1,4 @@
-//go:build esp32p4
+//go:build esp32c5 || esp32p4
 
 package interrupt
 
@@ -8,23 +8,6 @@ import (
 	"runtime/volatile"
 	"unsafe"
 )
-
-// State represents the previous global interrupt state.
-type State uintptr
-
-// Disable disables all interrupts and returns the previous interrupt state.
-func Disable() (state State) {
-	return State(riscv.DisableInterrupts())
-}
-
-// Restore restores interrupts to what they were before. Give the previous state
-// returned by Disable as a parameter.
-func Restore(state State) {
-	riscv.EnableInterrupts(uintptr(state))
-}
-
-//go:extern tinygo_saved_ra
-var tinygo_saved_ra uintptr
 
 // interruptDepth counts nested interrupt handlers per core. In() uses it
 // instead of reading mcause, because on the CLIC mcause must retain the
@@ -50,7 +33,7 @@ const clicExtIntrNumOffset = 16
 
 // clicSource maps a CPU interrupt number (as used for INTMTX routing and by
 // the rest of TinyGo) to its CLIC per-source register index.
-func clicSource(n uint32) uint32 {
+func clicSource(n uintptr) uintptr {
 	return n + clicExtIntrNumOffset
 }
 
@@ -69,18 +52,18 @@ func clicEncodePriority(level uint8) uint8 {
 	return level<<(8-clicNLBITS) | clicLowBits
 }
 
-func clicSetPriority(n uint32, level uint8) {
-	reg := (*volatile.Register8)(unsafe.Pointer(uintptr(clicIntBase + clicSource(n)*4 + 3)))
+func clicSetPriority(n uintptr, level uint8) {
+	reg := (*volatile.Register8)(unsafe.Pointer(clicIntBase + clicSource(n)*4 + 3))
 	reg.Set(clicEncodePriority(level))
 }
 
-func clicGetPriority(n uint32) uint8 {
-	reg := (*volatile.Register8)(unsafe.Pointer(uintptr(clicIntBase + clicSource(n)*4 + 3)))
+func clicGetPriority(n uintptr) uint8 {
+	reg := (*volatile.Register8)(unsafe.Pointer(clicIntBase + clicSource(n)*4 + 3))
 	return reg.Get() >> (8 - clicNLBITS)
 }
 
-func clicSetEnable(n uint32, enable bool) {
-	reg := (*volatile.Register8)(unsafe.Pointer(uintptr(clicIntBase + clicSource(n)*4 + 1)))
+func clicSetEnable(n uintptr, enable bool) {
+	reg := (*volatile.Register8)(unsafe.Pointer(clicIntBase + clicSource(n)*4 + 1))
 	if enable {
 		reg.Set(1)
 	} else {
@@ -88,29 +71,28 @@ func clicSetEnable(n uint32, enable bool) {
 	}
 }
 
-func clicClearPending(n uint32) {
-	reg := (*volatile.Register8)(unsafe.Pointer(uintptr(clicIntBase + clicSource(n)*4)))
+func clicClearPending(n uintptr) {
+	reg := (*volatile.Register8)(unsafe.Pointer(clicIntBase + clicSource(n)*4))
 	reg.Set(0)
 }
 
 // Enable registers a CPU interrupt.
-// The ESP32-P4 CLIC supports up to 48 interrupt sources.
 func (i Interrupt) Enable() error {
-	if i.num < 1 || i.num > 47 {
-		return errors.New("interrupt for ESP32-P4 must be in range of 1 through 47")
+	if i.num < 1 || i.num >= numCPUInterrupts {
+		return errors.New("interrupt number out of range")
 	}
 	// The CLIC is per core and peripherals are routed to core 0, so core 1
 	// asks core 0 to enable the line.
 	if currentCPU() != 0 {
-		enableOnCore0(uint32(i.num))
+		enableOnCore0(i.num)
 		return nil
 	}
-	enableLocal(uint32(i.num))
+	enableLocal(i.num)
 	return nil
 }
 
 // enableLocal enables the given CPU interrupt in the CLIC of the calling core.
-func enableLocal(num uint32) {
+func enableLocal(num uintptr) {
 	mask := riscv.DisableInterrupts()
 
 	src := clicSource(num)
@@ -118,11 +100,11 @@ func enableLocal(num uint32) {
 	// Enable interrupt via CLIC.
 	clicSetEnable(num, true)
 
-	// Set rising-edge triggered. TRIG field is at bits[2:1]; rising edge =
-	// 0b01 << 1 = 0x02. MODE bits [7:6] are read-only and fixed to 0b11, and
-	// SHV (bit 0) stays 0 so dispatch uses the classic MTVEC jump table.
-	attrReg := (*volatile.Register8)(unsafe.Pointer(uintptr(clicIntBase + src*4 + 2)))
-	attrReg.Set(0xC2) // machine mode, rising-edge triggered, non-vectored
+	// Set the trigger type in TRIG, bits [2:1]. MODE bits [7:6] are read-only
+	// and fixed to 0b11, and SHV (bit 0) stays 0 so dispatch uses the classic
+	// MTVEC jump table.
+	attrReg := (*volatile.Register8)(unsafe.Pointer(clicIntBase + src*4 + 2))
+	attrReg.Set(clicAttr)
 
 	// Set priority above threshold.
 	clicSetPriority(num, defaultThreshold)
@@ -147,7 +129,7 @@ func signalInterrupt()
 func currentCPU() uint32
 
 //go:linkname enableOnCore0 runtime.enableInterruptOnCore0
-func enableOnCore0(num uint32)
+func enableOnCore0(num uintptr)
 
 const (
 	IRQNUM_1 = 1 + iota
@@ -311,7 +293,7 @@ func handleInterrupt() {
 
 	// The CLIC reports the interrupt vector as source = cpu_number + 16 in
 	// mcause; recover the CPU interrupt number used throughout TinyGo.
-	interruptNumber := uint32(mcause&0x3f) - clicExtIntrNumOffset
+	interruptNumber := mcause&0x3f - clicExtIntrNumOffset
 
 	if !exception && interruptNumber > 0 {
 		// Save MSTATUS & MEPC, which could be overwritten by another CPU interrupt.
@@ -359,25 +341,5 @@ func handleInterrupt() {
 		riscv.MEPC.Set(mepc)
 	} else {
 		handleException(mcause)
-	}
-}
-
-func handleException(mcause uintptr) {
-	println("*** Exception:     pc:", riscv.MEPC.Get())
-	println("*** Exception:   code:", uint32(mcause&0x1f))
-	println("*** Exception: mcause:", mcause)
-	println("*** Exception:     ra:", tinygo_saved_ra)
-	switch uint32(mcause & 0x1f) {
-	case riscv.InstructionAccessFault:
-		println("***    virtual address:", riscv.MTVAL.Get())
-	case riscv.IllegalInstruction:
-		println("***            opcode:", riscv.MTVAL.Get())
-	case riscv.LoadAccessFault:
-		println("***      read address:", riscv.MTVAL.Get())
-	case riscv.StoreOrAMOAccessFault:
-		println("***     write address:", riscv.MTVAL.Get())
-	}
-	for {
-		riscv.Asm("wfi")
 	}
 }

@@ -13,9 +13,12 @@ import (
 	"tinygo.org/x/go-llvm"
 )
 
-// LLVM recursively expands each struct field and array element into separate
-// values. Pass larger aggregates indirectly before LLVM expands them.
-const maxDirectAggregateValues = 1024
+// LLVM expands each struct field and array element into a separate value, so
+// larger aggregates are kept in memory and copied with memcpy.
+const maxDirectAggregateValues = 64
+
+// Storage for aggregates up to this size ignores the stack allocation limit.
+const maxStackCapAggregateValues = 1024
 
 // The WebAssembly JavaScript API limits function types to 1000 parameters.
 // Apply the same internal ABI cap on every target.
@@ -346,4 +349,61 @@ func (b *builder) parseMakeClosure(expr *ssa.MakeClosure) (llvm.Value, error) {
 	_, fn := b.getFunction(f)
 	b.markReflectFunctionValue(f, fn)
 	return b.createFuncValue(fn, context, f.Signature), nil
+}
+
+// getImportFuncValueWrapper returns a Go ABI function that calls the given
+// import, so the import can be used as a function value. It returns a nil
+// value if the import and Go ABIs differ for this signature.
+func (c *context) getImportFuncValueWrapper(fn *ssa.Function) llvm.Value {
+	importType, importFn := c.getFunction(fn)
+	wrapperName := importFn.Name() + "$funcvalue"
+	if wrapper := c.mod.NamedFunction(wrapperName); !wrapper.IsNil() {
+		return wrapper
+	}
+
+	// The Go ABI parameters must match the import parameters.
+	abi := c.getFunctionABI(fn.Signature, false)
+	if abi.indirectResult {
+		return llvm.Value{}
+	}
+	var goParams []llvm.Type
+	for i, param := range getParams(fn.Signature) {
+		if abi.params[i].indirect {
+			return llvm.Value{}
+		}
+		for _, info := range c.expandDirectFormalParamType(abi.params[i].llvmType, param.Name(), param.Type()) {
+			goParams = append(goParams, info.llvmType)
+		}
+	}
+	importParams := importType.ParamTypes()
+	if len(goParams) != len(importParams) || abi.resultType != importType.ReturnType() {
+		return llvm.Value{}
+	}
+	for i := range goParams {
+		if goParams[i] != importParams[i] {
+			return llvm.Value{}
+		}
+	}
+
+	paramTypes := append(append([]llvm.Type{}, importParams...), c.dataPtrType)
+	wrapper := llvm.AddFunction(c.mod, wrapperName, llvm.FunctionType(importType.ReturnType(), paramTypes, false))
+	c.addStandardAttributes(wrapper)
+	wrapper.SetLinkage(llvm.LinkOnceODRLinkage)
+	wrapper.SetUnnamedAddr(true)
+
+	b := builder{
+		context: c,
+		Builder: c.ctx.NewBuilder(),
+	}
+	defer b.Builder.Dispose()
+	block := b.ctx.AddBasicBlock(wrapper, "entry")
+	b.SetInsertPointAtEnd(block)
+	args := wrapper.Params()[:len(importParams)]
+	result := b.CreateCall(importType, importFn, args, "")
+	if importType.ReturnType().TypeKind() == llvm.VoidTypeKind {
+		b.CreateRetVoid()
+	} else {
+		b.CreateRet(result)
+	}
+	return wrapper
 }

@@ -4,7 +4,6 @@ package runtime
 
 import (
 	"device/avr"
-	"machine"
 	"runtime/interrupt"
 	"runtime/volatile"
 	"unsafe"
@@ -109,8 +108,9 @@ func abort() {
 	}
 }
 
-var ticksCount int64                // nanoseconds since start
-var nanosecondsInTick int64 = 16000 // nanoseconds per each tick
+var ticksCount int64 // nanoseconds since start
+// Timer0 overflows every 256 CPU cycles.
+var nanosecondsInTick int64 = 256 * 1e9 / int64(cpuFrequency())
 
 func initMonotonicTimer() {
 	ticksCount = 0
@@ -120,7 +120,7 @@ func initMonotonicTimer() {
 		ticks := volatile.LoadUint64((*uint64)(unsafe.Pointer(&ticksCount)))
 		ticks += uint64(nanosecondsInTick)
 		volatile.StoreUint64((*uint64)(unsafe.Pointer(&ticksCount)), ticks)
-	})
+	}).Enable()
 
 	// initial initialization of the Timer0
 	// - Mask interrupt
@@ -140,18 +140,34 @@ func initMonotonicTimer() {
 
 //go:linkname adjustMonotonicTimer machine.adjustMonotonicTimer
 func adjustMonotonicTimer() {
-	// adjust the nanosecondsInTick using volatile
+	// AVR has no 64-bit store, so assign with interrupts off.
 	mask := interrupt.Disable()
-	volatile.StoreUint64((*uint64)(unsafe.Pointer(&nanosecondsInTick)), uint64(currentNanosecondsInTick()))
+	nanosecondsInTick = currentNanosecondsInTick()
 	interrupt.Restore(mask)
 }
 
 func currentNanosecondsInTick() int64 {
-	// this time depends on clk_IO, prescale, mode and OCR0A
-	// assuming the clock source is CPU clock
-	prescaler := int64(avr.TCCR0B.Get() & 0x7)
-	clock := (int64(1e12) / prescaler) / int64(machine.CPUFrequency())
-	mode := avr.TCCR0A.Get() & 0x7
+	// This depends on clk_IO, prescaler, WGM mode, and OCR0A
+	// (assuming an internal CPU clock source).
+	tccr0b := avr.TCCR0B.Get()
+	var prescaler int64
+	switch tccr0b & 0x7 {
+	case 1:
+		prescaler = 1
+	case 2:
+		prescaler = 8
+	case 3:
+		prescaler = 64
+	case 4:
+		prescaler = 256
+	case 5:
+		prescaler = 1024
+	default:
+		return 0
+	}
+
+	// WGM0[1:0] are bits 1:0 of TCCR0A; WGM02 is bit 3 of TCCR0B.
+	mode := (avr.TCCR0A.Get() & 0x3) | ((tccr0b & 0x8) >> 1)
 
 	/*
 	 Mode WGM02 WGM01 WGM00 Timer/Counter       TOP  Update of  TOV Flag
@@ -163,24 +179,24 @@ func currentNanosecondsInTick() int64 {
 	 5    1     0     1     PWM, Phase Correct  OCRA TOP        BOTTOM
 	 7    1     1     1     Fast PWM            OCRA BOTTOM     TOP
 	*/
+	var counts int64
 	switch mode {
 	case 0, 3:
-		// normal & fast PWM
-		// TOV0 Interrupt when moving from MAX (0xff) to 0x00
-		return clock * 256 / 1000
+		// Normal & Fast PWM (TOP = 0xFF): 256 counts per overflow.
+		counts = 256
 	case 1:
-		// Phase Correct PWM
-		// TOV0 Interrupt when moving from MAX (0xff) to 0x00
-		return clock * 256 * 2 / 1000
-	case 2, 7:
-		// CTC & fast PWM
-		// TOV0 Interrupt when moving from MAX (OCRA) to 0x00
-		return clock * int64(avr.OCR0A.Get()) / 1000
+		// Phase Correct PWM (TOP = 0xFF): 0..255..0 is 510 counts per period.
+		counts = 510
+	case 7:
+		// Fast PWM with TOP = OCR0A has OCR0A+1 counts per overflow.
+		// Mode 2 (CTC) sets TOV0 at MAX rather than TOP (ATmega328P datasheet section 15.7.2, Table 15-8).
+		counts = int64(avr.OCR0A.Get()) + 1
 	case 5:
-		// Phase Correct PWM
-		// TOV0 Interrupt when moving from MAX (OCRA) to 0x00
-		return clock * int64(avr.OCR0A.Get()) * 2 / 1000
+		// Phase Correct PWM (TOP = OCR0A): 2*OCR0A counts per period.
+		counts = int64(avr.OCR0A.Get()) * 2
+	default:
+		counts = 1
 	}
 
-	return clock / 1000 // for unknown
+	return counts * prescaler * 1e9 / int64(cpuFrequency())
 }

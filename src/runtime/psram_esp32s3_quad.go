@@ -102,7 +102,7 @@ func initPSRAM() string {
 
 	// CS1: function 0 is the SPICS1 signal (soc/io_mux_reg.h FUNC_SPICS1_SPICS1).
 	// The ROM sets up WP and HD for Quad I/O (psram_gpio_config).
-	esp.IO_MUX.SetGPIO26_MCU_SEL(0)
+	esp.IO_MUX.SetGPIO_MCU_SEL(26, 0)
 	romSPIFlashSelectQIOPins(quadWPPin, 0)
 
 	// SPI0 and SPI1 share these select timing registers for PSRAM

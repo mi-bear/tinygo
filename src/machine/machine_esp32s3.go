@@ -8,10 +8,13 @@ import (
 	"runtime/interrupt"
 	"runtime/volatile"
 	"sync"
-	"unsafe"
+	_ "unsafe"
 )
 
 const deviceName = esp.Device
+
+// The app image header is at the start of flash.
+const flashImageOffset = 0
 
 const xtalClock = 40_000000       // 40MHz
 const apbClock = 80_000000        // 80MHz
@@ -242,19 +245,19 @@ func (p Pin) configure(config PinConfig, signal uint32) {
 // mux returns the I/O mux configuration register corresponding to the given
 // GPIO pin.
 func (p Pin) mux() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.IO_MUX.GPIO0), uintptr(p)*4))
+	return &esp.IO_MUX.GPIO[p]
 }
 
 // outFunc returns the FUNCx_OUT_SEL_CFG register used for configuring the
 // output function selection.
 func (p Pin) outFunc() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.FUNC0_OUT_SEL_CFG), uintptr(p)*4))
+	return &esp.GPIO.FUNC_OUT_SEL_CFG[p]
 }
 
 // inFunc returns the FUNCy_IN_SEL_CFG register used for configuring the input
 // function selection.
 func inFunc(signal uint32) *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.FUNC0_IN_SEL_CFG), uintptr(signal)*4))
+	return &esp.GPIO.FUNC_IN_SEL_CFG[signal]
 }
 
 // Set the pin to high or low.
@@ -314,7 +317,7 @@ func (p Pin) Get() bool {
 }
 
 func (p Pin) pinReg() *volatile.Register32 {
-	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.GPIO.PIN0), uintptr(p)*4))
+	return &esp.GPIO.PIN[p]
 }
 
 const maxPin = 49

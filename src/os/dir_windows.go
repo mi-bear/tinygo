@@ -20,11 +20,16 @@ type dirInfo struct {
 	eof   bool
 }
 
+func (f *File) seek(offset int64, whence int) (int64, error) {
+	f.dirinfo = nil
+	return f.handle.Seek(offset, whence)
+}
+
 func (f *File) readdir(n int, mode readdirMode) ([]string, []DirEntry, []FileInfo, error) {
 	if f.handle == nil {
 		return nil, nil, nil, &PathError{Op: "readdir", Path: f.name, Err: ErrClosed}
 	}
-	h := syscallFd(f.handle.(unixFileHandle))
+	h := syscall.Handle(f.Fd())
 	if f.dirinfo == nil {
 		f.dirinfo = &dirInfo{class: windows.FileFullDirectoryRestartInfo}
 	}

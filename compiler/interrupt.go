@@ -2,7 +2,6 @@ package compiler
 
 import (
 	"strconv"
-	"strings"
 
 	"golang.org/x/tools/go/ssa"
 	"tinygo.org/x/go-llvm"
@@ -18,6 +17,9 @@ func (b *builder) createInterruptGlobal(instr *ssa.CallCommon) (llvm.Value, erro
 	id, ok := instr.Args[0].(*ssa.Const)
 	if !ok {
 		return llvm.Value{}, b.makeError(instr.Pos(), "interrupt ID is not a constant")
+	}
+	if id.Int64() < 0 {
+		return llvm.Value{}, b.makeError(instr.Pos(), "interrupt ID must not be negative")
 	}
 
 	// Get the func value, which also must be a compile time constant.
@@ -55,7 +57,7 @@ func (b *builder) createInterruptGlobal(instr *ssa.CallCommon) (llvm.Value, erro
 	initializer = b.CreateInsertValue(initializer, funcContext, 0, "")
 	initializer = b.CreateInsertValue(initializer, funcPtr, 1, "")
 	initializer = b.CreateInsertValue(initializer, llvm.ConstNamedStruct(globalLLVMType.StructTypeAtIndex(2), []llvm.Value{
-		llvm.ConstInt(b.intType, uint64(id.Int64()), true),
+		llvm.ConstInt(b.uintptrType, id.Uint64(), true),
 	}), 2, "")
 	global.SetInitializer(initializer)
 
@@ -75,23 +77,9 @@ func (b *builder) createInterruptGlobal(instr *ssa.CallCommon) (llvm.Value, erro
 	}
 
 	// Create the runtime/interrupt.Interrupt type. It is a struct with a single
-	// member of type int.
-	num := llvm.ConstPtrToInt(global, b.intType)
+	// member of type uintptr.
+	num := llvm.ConstPtrToInt(global, b.uintptrType)
 	interrupt := llvm.ConstNamedStruct(b.mod.GetTypeByName("runtime/interrupt.Interrupt"), []llvm.Value{num})
-
-	// Add dummy "use" call for AVR, because interrupts may be used even though
-	// they are never referenced again. This is unlike Cortex-M or the RISC-V
-	// PLIC where each interrupt must be enabled using the interrupt number, and
-	// thus keeps the Interrupt object alive.
-	// This call is removed during interrupt lowering.
-	if strings.HasPrefix(b.Triple, "avr") {
-		useFn := b.mod.NamedFunction("runtime/interrupt.use")
-		if useFn.IsNil() {
-			useFnType := llvm.FunctionType(b.void, []llvm.Type{interrupt.Type()}, false)
-			useFn = llvm.AddFunction(b.mod, "runtime/interrupt.use", useFnType)
-		}
-		b.CreateCall(useFn.GlobalValueType(), useFn, []llvm.Value{interrupt}, "")
-	}
 
 	return interrupt, nil
 }

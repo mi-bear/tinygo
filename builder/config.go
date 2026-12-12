@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 
 	"github.com/tinygo-org/tinygo/compileopts"
 	"github.com/tinygo-org/tinygo/goenv"
@@ -48,12 +49,14 @@ func NewConfig(options *compileopts.Options) (*compileopts.Config, error) {
 	// compiled with the latest Go version.
 	// This may be a bit too aggressive: if the newer version doesn't change the
 	// Go language we will most likely be able to compile it.
-	buildMajor, buildMinor, _, err := goenv.Parse(runtime.Version())
-	if err != nil {
-		return nil, err
-	}
-	if buildMajor != 1 || buildMinor < gorootMinor {
-		return nil, fmt.Errorf("cannot compile with Go toolchain version go%d.%d (TinyGo was built using toolchain version %s)", gorootMajor, gorootMinor, runtime.Version())
+	if runtime.Compiler != "tinygo" {
+		buildMajor, buildMinor, _, err := goenv.Parse(runtime.Version())
+		if err != nil {
+			return nil, err
+		}
+		if buildMajor != 1 || buildMinor < gorootMinor {
+			return nil, fmt.Errorf("cannot compile with Go toolchain version go%d.%d (TinyGo was built using toolchain version %s)", gorootMajor, gorootMinor, runtime.Version())
+		}
 	}
 
 	config := &compileopts.Config{
@@ -72,7 +75,9 @@ func NewConfig(options *compileopts.Options) (*compileopts.Config, error) {
 	if config.PanicUnwind() == "explicit" && !config.SupportsExplicitUnwind() {
 		return nil, fmt.Errorf("explicit panic unwinding is not supported on %s", config.Triple())
 	}
-	if config.PanicUnwind() == "explicit" && config.Scheduler() == "threads" {
+	// Cooperative threads (wasip3) only switch at blocking calls, so a single
+	// unwind signal is enough there.
+	if config.PanicUnwind() == "explicit" && config.Scheduler() == "threads" && !slices.Contains(config.BuildTags(), "wasip3") {
 		return nil, errors.New("explicit panic unwinding is not supported with the threads scheduler")
 	}
 	return config, nil

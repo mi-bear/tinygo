@@ -588,11 +588,11 @@ func TestAggregateFunctionABI(t *testing.T) {
 
 			checkFunctionParamABI(t, mod, "main.readDirectAggregates", false, false)
 			checkFunctionParamABI(t, mod, "main.readLimitAggregates", false, false)
-			checkFunctionParamABI(t, mod, "main.readBoundaryAggregates", true, false)
-			checkFunctionParamABI(t, mod, "main.readAggregates", true, false)
-			checkFunctionParamABI(t, mod, "main.readSingleAggregate", false)
-			checkFunctionParamABI(t, mod, "main.readThreeAggregates", true, false, false)
-			checkFunctionParamABI(t, mod, "main.readResultBudget", false, true)
+			checkFunctionParamABI(t, mod, "main.readBoundaryAggregates", true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false)
+			checkFunctionParamABI(t, mod, "main.readAggregates", true, true)
+			checkFunctionParamABI(t, mod, "main.readSingleAggregate", true)
+			checkFunctionParamABI(t, mod, "main.readThreeAggregates", true, true, true)
+			checkFunctionParamABI(t, mod, "main.readResultBudget", false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true)
 			checkFunctionParamABI(t, mod, "readAggregateExport", false)
 			if target == "wasm" {
 				if err := ValidateWasmFunctionParameters(mod); err != nil {
@@ -912,18 +912,18 @@ func TestAggregateValueCount(t *testing.T) {
 		exceeded bool
 	}{
 		{"empty", llvm.ArrayType(byteType, 0), 0, false},
-		{"limit", llvm.ArrayType(byteType, 1024), 1024, false},
-		{"over limit", llvm.ArrayType(byteType, 1025), 0, true},
+		{"limit", llvm.ArrayType(byteType, maxDirectAggregateValues), maxDirectAggregateValues, false},
+		{"over limit", llvm.ArrayType(byteType, maxDirectAggregateValues+1), 0, true},
 		{"combined limit", ctx.StructType([]llvm.Type{
-			llvm.ArrayType(byteType, 512),
-			llvm.ArrayType(byteType, 512),
-		}, false), 1024, false},
+			llvm.ArrayType(byteType, maxDirectAggregateValues/2),
+			llvm.ArrayType(byteType, maxDirectAggregateValues/2),
+		}, false), maxDirectAggregateValues, false},
 		{"combined over limit", ctx.StructType([]llvm.Type{
-			llvm.ArrayType(byteType, 1000),
-			llvm.ArrayType(byteType, 1000),
+			llvm.ArrayType(byteType, maxDirectAggregateValues-1),
+			llvm.ArrayType(byteType, maxDirectAggregateValues-1),
 		}, false), 0, true},
 		{"comma-ok over limit", ctx.StructType([]llvm.Type{
-			llvm.ArrayType(byteType, 1024),
+			llvm.ArrayType(byteType, maxDirectAggregateValues),
 			ctx.Int1Type(),
 		}, false), 0, true},
 	}
@@ -1119,5 +1119,54 @@ func TestRawSyscallNoError(t *testing.T) {
 	}
 	if strings.Contains(ir, "syscallError") {
 		t.Error("RawSyscallNoError was lowered with errno handling")
+	}
+}
+
+// Imports can be used as function values, //export functions cannot.
+func TestImportFuncValue(t *testing.T) {
+	t.Parallel()
+
+	options := &compileopts.Options{Target: "wasm"}
+	mod, errs := testCompilePackage(t, options, "wasmimport-funcvalue.go")
+	defer mod.Dispose()
+	for _, err := range errs {
+		t.Error(err)
+	}
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each wrapper takes the import parameters plus a context pointer.
+	for _, name := range []string{"voidimport", "intimport"} {
+		importFn := mod.NamedFunction("main." + name)
+		wrapper := mod.NamedFunction("main." + name + "$funcvalue")
+		if importFn.IsNil() || wrapper.IsNil() {
+			t.Errorf("%s: missing import (%t) or wrapper (%t)", name, importFn.IsNil(), wrapper.IsNil())
+			continue
+		}
+		if got, want := len(wrapper.Params()), len(importFn.Params())+1; got != want {
+			t.Errorf("%s: wrapper has %d parameters, want %d", name, got, want)
+		}
+		if wrapper.IsDeclaration() {
+			t.Errorf("%s: wrapper has no body", name)
+			continue
+		}
+		called := false
+		for inst := wrapper.EntryBasicBlock().FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+			if !inst.IsACallInst().IsNil() && inst.CalledValue() == importFn {
+				called = true
+			}
+		}
+		if !called {
+			t.Errorf("%s: wrapper does not call the import", name)
+		}
+	}
+
+	_, errs = testCompilePackage(t, options, "export-funcvalue.go")
+	if len(errs) != 1 {
+		t.Fatalf("got %d errors for exported function value, want 1: %v", len(errs), errs)
+	}
+	if want := "cannot use an exported function as value: main.exported"; !strings.Contains(errs[0].Error(), want) {
+		t.Errorf("got error %q, want it to contain %q", errs[0], want)
 	}
 }

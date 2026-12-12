@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -185,6 +187,60 @@ func TestSuiteShards(t *testing.T) {
 		}
 		if !slices.Equal(got, tc.want) {
 			t.Fatalf("shard %d: got %v, want %v", tc.shard, got, tc.want)
+		}
+	}
+}
+
+func TestFailureSummary(t *testing.T) {
+	var s failureSummary
+	w := s.writer(io.Discard)
+	io.WriteString(w, "ok  \tbytes\t0.1s\n--- FAIL: TestA (0.00s)\n    --- FAIL: TestA/sub (0.00s)\nFAIL\n")
+	io.WriteString(w, "FAIL\tsort\t0.2s\nfatal error: out of memory\nFAIL\timage/png\t0.4s\n")
+	s.finish([]string{"bytes", "sort", "image/png"}, errors.New("exit status 1"))
+	s.finish([]string{"-skip=^TestX$", "go/doc"}, errors.New("exit status 1"))
+	want := []packageFailure{
+		{"sort", []string{"TestA", "TestA/sub"}, ""},
+		{"image/png", nil, "fatal error: out of memory"},
+		{"go/doc", nil, ""},
+	}
+	if !slices.EqualFunc(s.failed, want, func(a, b packageFailure) bool {
+		return a.name == b.name && slices.Equal(a.tests, b.tests) && a.fatal == b.fatal
+	}) {
+		t.Fatalf("failures = %+v, want %+v", s.failed, want)
+	}
+}
+
+func TestSplitTestFilters(t *testing.T) {
+	rest, filters := splitTestFilters([]string{"-gc=precise", "-run", "^TestA$", "-skip=TestB", "--skip", "TestC", "-tags=x"})
+	if want := []string{"-gc=precise", "-tags=x"}; !slices.Equal(rest, want) {
+		t.Errorf("rest = %v, want %v", rest, want)
+	}
+	if filters.run != "^TestA$" || !slices.Equal(filters.skips, []string{"TestB", "TestC"}) {
+		t.Errorf("filters = %+v", filters)
+	}
+}
+
+func TestBlockGCRules(t *testing.T) {
+	for _, tc := range []struct {
+		goos, gc string
+		want     bool
+	}{
+		{"darwin", "gc.precise", true},
+		{"darwin", "gc.boehm", false},
+		{"linux", "gc.conservative", false},
+	} {
+		target := targetInfo{GOOS: tc.goos, GOARCH: "arm64", BuildTags: []string{tc.gc}}
+		rules := rulesFor(target, options{mode: modeFull}, tc.goos)
+		if rules.err != nil {
+			t.Fatal(rules.err)
+		}
+		got := slices.Contains(rules.planPackage("internal/mediatype").skips, `^TestAllocs$`)
+		if got != tc.want {
+			t.Errorf("%s %s: TestAllocs skipped = %t, want %t", tc.goos, tc.gc, got, tc.want)
+		}
+		png := slices.Contains(rules.planPackage("image/png").skips, `^TestDimensionOverflow$`)
+		if png != (tc.gc != "gc.boehm") {
+			t.Errorf("%s %s: TestDimensionOverflow skipped = %t", tc.goos, tc.gc, png)
 		}
 	}
 }

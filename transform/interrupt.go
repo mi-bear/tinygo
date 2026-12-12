@@ -90,8 +90,9 @@ func LowerInterrupts(mod llvm.Module) []error {
 				initializer := handler.Initializer()
 				context := initializer.AggregateElement(0)
 				funcPtr := initializer.AggregateElement(1).Operand(0)
-				builder.CreateCall(funcPtr.GlobalValueType(), funcPtr, []llvm.Value{
-					num,
+				funcType := funcPtr.GlobalValueType()
+				builder.CreateCall(funcType, funcPtr, []llvm.Value{
+					llvm.ConstInt(funcType.ParamTypes()[0], uint64(num.SExtValue()), true),
 					context,
 				}, "")
 			}
@@ -143,9 +144,9 @@ func LowerInterrupts(mod llvm.Module) []error {
 		}
 	}
 
-	// Remove now-useless runtime/interrupt.use calls. These are used for some
-	// platforms like AVR that do not need to enable interrupts to use them, so
-	// need another way to keep them alive.
+	// Remove now-useless runtime/interrupt.use calls. Interrupt.Enable calls
+	// runtime/interrupt.use on AVR, where peripherals enable their own
+	// interrupts, to keep the interrupt alive.
 	// After interrupts have been lowered, this call is useless and would cause
 	// a linker error so must be removed.
 	for _, call := range getUses(mod.NamedFunction("runtime/interrupt.use")) {

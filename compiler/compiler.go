@@ -278,6 +278,22 @@ type phiNode struct {
 	llvm llvm.Value
 }
 
+// AddTargetABIFlag adds the "target-abi" flag, which is necessary on RISC-V
+// otherwise it will pick one that doesn't match the -mabi Clang flag.
+func (c *Config) AddTargetABIFlag(mod llvm.Module) {
+	if c.ABI == "" {
+		return
+	}
+	ctx := mod.Context()
+	mod.AddNamedMetadataOperand("llvm.module.flags",
+		ctx.MDNode([]llvm.Metadata{
+			llvm.ConstInt(ctx.Int32Type(), 1, false).ConstantAsMetadata(), // Error on mismatch
+			ctx.MDString("target-abi"),
+			ctx.MDString(c.ABI),
+		}),
+	)
+}
+
 // NewTargetMachine returns a new llvm.TargetMachine based on the passed-in
 // configuration. It is used by the compiler and is needed for machine code
 // emission.
@@ -418,17 +434,7 @@ func CompilePackage(moduleName string, pkg *loader.Package, ssaPkg *ssa.Package,
 		c.dibuilder.Destroy()
 	}
 
-	// Add the "target-abi" flag, which is necessary on RISC-V otherwise it will
-	// pick one that doesn't match the -mabi Clang flag.
-	if c.ABI != "" {
-		c.mod.AddNamedMetadataOperand("llvm.module.flags",
-			c.ctx.MDNode([]llvm.Metadata{
-				llvm.ConstInt(c.i32, 1, false).ConstantAsMetadata(), // Error on mismatch
-				c.ctx.MDString("target-abi"),
-				c.ctx.MDString(c.ABI),
-			}),
-		)
-	}
+	c.AddTargetABIFlag(c.mod)
 
 	return c.mod, c.diagnostics
 }
@@ -1455,6 +1461,12 @@ func (b *builder) createFunction() {
 	// Find loops that zero a slice, to be replaced with a memset.
 	clearLoops := findClearLoops(b.fn)
 
+	isPkgInitFn := b.fn.Synthetic == "package initializer"
+	var initCalls []*ssa.Call
+	if isPkgInitFn {
+		initCalls = b.initFuncCalls()
+	}
+
 	// Fill blocks with instructions.
 	b.loweringBody = true
 	for _, block := range b.fn.DomPreorder() {
@@ -1468,7 +1480,13 @@ func (b *builder) createFunction() {
 			b.createClearLoop(loop, block)
 			continue
 		}
-		for _, instr := range block.Instrs {
+		instrs := block.Instrs
+		if len(initCalls) != 0 && block == initCalls[0].Block() {
+			// Leave out the init#N calls before the return.
+			n := len(instrs) - 1 - len(initCalls)
+			instrs = append(instrs[:n:n], instrs[len(instrs)-1])
+		}
+		for _, instr := range instrs {
 			if instr, ok := instr.(*ssa.DebugRef); ok {
 				if !b.Debug {
 					continue
@@ -1578,6 +1596,83 @@ func (b *builder) createFunction() {
 	if b.info.wasmExport != "" {
 		b.createWasmExport()
 	}
+
+	if isPkgInitFn {
+		b.splitInitVars(initCalls)
+	}
+}
+
+// initFuncCalls returns the init#N calls of the go/ssa package initializer.
+// They must be the last instructions before its return.
+func (b *builder) initFuncCalls() []*ssa.Call {
+	var calls []*ssa.Call
+	for _, block := range b.fn.Blocks {
+		for _, instr := range block.Instrs {
+			call, ok := instr.(*ssa.Call)
+			if !ok {
+				continue
+			}
+			callee := call.Call.StaticCallee()
+			if callee != nil && callee.Parent() == nil && callee.Pkg == b.fn.Pkg && strings.HasPrefix(callee.Name(), "init#") {
+				calls = append(calls, call)
+			}
+		}
+	}
+	if len(calls) == 0 {
+		return nil
+	}
+	instrs := calls[0].Block().Instrs
+	end := len(instrs) - 1
+	_, ok := instrs[end].(*ssa.Return)
+	for i, call := range calls {
+		j := end - len(calls) + i
+		ok = ok && j >= 0 && instrs[j] == ssa.Instruction(call)
+	}
+	if !ok {
+		panic("init functions are not at the end of " + b.fn.RelString(nil))
+	}
+	return calls
+}
+
+// splitInitVars replaces <pkg>.init with a function that calls <pkg>.init$vars,
+// the go/ssa package initializer without its init#N calls, then each init#N.
+func (b *builder) splitInitVars(calls []*ssa.Call) {
+	vars := b.llvmFn
+	name := vars.Name()
+	vars.SetName(name + "$vars")
+	fn := llvm.AddFunction(b.mod, name, b.llvmFnType)
+	fn.SetLinkage(vars.Linkage())
+	fn.SetVisibility(vars.Visibility())
+	fn.SetUnnamedAddr(true)
+	b.addStandardAttributes(fn)
+	vars.SetLinkage(llvm.InternalLinkage)
+	vars.SetVisibility(llvm.DefaultVisibility)
+	switch b.fn.Pkg.Pkg.Path() {
+	case "runtime":
+		// initHeap and other functions in package runtime read package variables
+		// before runtime.initAll, so interp must evaluate runtime.init$vars completely.
+		vars.AddFunctionAttr(b.ctx.CreateStringAttribute("tinygo-noruntime", ""))
+	}
+
+	// Lower the calls in fn, as createFunction lowers other calls, so each call
+	// receives the unwind check of the current unwind mode.
+	llvmFn, unwindReturn, info := b.llvmFn, b.unwindReturn, b.currentBlockInfo
+	b.llvmFn, b.unwindReturn, b.currentBlockInfo = fn, llvm.BasicBlock{}, &blockInfo{}
+	b.SetInsertPointAtEnd(b.ctx.AddBasicBlock(fn, "entry"))
+	difunc := llvm.Metadata{}
+	if b.Debug {
+		difunc = b.attachDebugInfoRaw(b.fn, fn, "", b.packageDir, 0)
+	}
+	b.SetCurrentDebugLocation(0, 0, difunc, llvm.Metadata{})
+	b.loweringBody = true
+	b.createInvokeWithAnalysis(b.llvmFnType, vars, []llvm.Value{b.dataPtrUndef}, "", b.functionMayUnwind(b.fn), b.functionMaySuspend(b.fn))
+	for _, call := range calls {
+		fnType, callee := b.getFunction(call.Call.StaticCallee())
+		b.createInvoke(fnType, callee, []llvm.Value{b.dataPtrUndef}, "", &call.Call)
+	}
+	b.CreateRetVoid()
+	b.loweringBody = false
+	b.llvmFn, b.unwindReturn, b.currentBlockInfo = llvmFn, unwindReturn, info
 }
 
 // posser is an interface that's implemented by both ssa.Value and
@@ -1916,13 +2011,6 @@ func isUntypedNil(v ssa.Value) bool {
 	return ok && basic.Kind() == types.UntypedNil
 }
 
-func boolToUint64(b bool) uint64 {
-	if b {
-		return 1
-	}
-	return 0
-}
-
 func (c *context) isMemComparison(expr *ssa.BinOp) bool {
 	return (expr.Op == token.EQL || expr.Op == token.NEQ) && directEqualCost(expr.X.Type()) > maxDirectEqualCost
 }
@@ -2055,6 +2143,10 @@ func (b *builder) createIndirectStorage(typ llvm.Type, name string) llvm.Value {
 	size := llvm.ConstInt(b.uintptrType, b.targetData.TypeAllocSize(typ), false)
 	layout := b.createObjectLayout(typ, b.fn.Pos())
 	ptr := b.createAlloc(size, layout, b.targetData.ABITypeAlignment(typ), name)
+	if !aggregateValueCountExceeds(typ, maxStackCapAggregateValues) {
+		// Aggregates this small used to be SSA values in stack slots of any size.
+		ptr.SetMetadata(b.ctx.MDKindID("tinygo.nostackcap"), b.ctx.MDNode(nil))
+	}
 	if b.NeedsStackObjects {
 		b.trackPointer(ptr)
 	}
@@ -2626,6 +2718,8 @@ func (b *builder) createFunctionCall(instr *ssa.CallCommon) (llvm.Value, error) 
 		case name == "runtime.exportedFuncPtr":
 			_, ptr := b.getFunction(instr.Args[0].(*ssa.Function))
 			return b.CreatePtrToInt(ptr, b.uintptrType, ""), nil
+		case name == "runtime.decomposeInterface":
+			return b.createDecomposeInterface(instr)
 		case name == "internal/abi.FuncPCABI0":
 			retval := b.createDarwinFuncPCABI0Call(instr)
 			if !retval.IsNil() {
@@ -2735,11 +2829,20 @@ func (b *builder) getValue(expr ssa.Value, pos token.Pos) llvm.Value {
 		}
 		return b.createConst(expr, pos)
 	case *ssa.Function:
+		var fn llvm.Value
 		if b.getFunctionInfo(expr).isExported() {
-			b.addError(expr.Pos(), "cannot use an exported function as value: "+expr.String())
-			return llvm.Undef(b.getLLVMType(expr.Type()))
+			// Imports (//go:wasmimport) are wrapped in a Go ABI function.
+			// Other exported functions use a different ABI.
+			if expr.Blocks == nil {
+				fn = b.getImportFuncValueWrapper(expr)
+			}
+			if fn.IsNil() {
+				b.addError(expr.Pos(), "cannot use an exported function as value: "+expr.String())
+				return llvm.Undef(b.getLLVMType(expr.Type()))
+			}
+		} else {
+			_, fn = b.getFunction(expr)
 		}
-		_, fn := b.getFunction(expr)
 		b.markReflectFunctionValue(expr, fn)
 		return b.createFuncValue(fn, b.dataPtrUndef, expr.Signature)
 	case *ssa.Global:
@@ -2906,7 +3009,10 @@ func (b *builder) createExpr(expr ssa.Value) (llvm.Value, error) {
 	case *ssa.BinOp:
 		if isUntypedNil(expr.X) && isUntypedNil(expr.Y) {
 			// go/ssa gives a constant nil compared against nil the type untyped nil.
-			return llvm.ConstInt(b.ctx.Int1Type(), boolToUint64(expr.Op == token.EQL), false), nil
+			if expr.Op == token.EQL {
+				return b.i1True, nil
+			}
+			return b.i1False, nil
 		}
 		if b.isMemComparison(expr) {
 			innerType := expr.X.Type()
@@ -3885,11 +3991,10 @@ func (c *context) createConst(expr *ssa.Const, pos token.Pos) llvm.Value {
 	case *types.Basic:
 		llvmType := c.getLLVMType(typ)
 		if typ.Info()&types.IsBoolean != 0 {
-			n := uint64(0)
 			if constant.BoolVal(expr.Value) {
-				n = 1
+				return c.i1True
 			}
-			return llvm.ConstInt(llvmType, n, false)
+			return c.i1False
 		} else if typ.Info()&types.IsString != 0 {
 			str := constant.StringVal(expr.Value)
 			strLen := llvm.ConstInt(c.uintptrType, uint64(len(str)), false)

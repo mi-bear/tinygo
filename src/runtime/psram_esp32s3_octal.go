@@ -105,8 +105,8 @@ func initPSRAM() string {
 	// Quad SPI driver's FUN_WPU pull-up approach (the Quad driver operates
 	// at single-data-rate 40 MHz and the pull-up ensures CS1 isn't
 	// floating when deasserted).
-	esp.IO_MUX.SetGPIO26_MCU_SEL(0)
-	esp.IO_MUX.SetGPIO26_FUN_DRV(3)
+	esp.IO_MUX.SetGPIO_MCU_SEL(26, 0)
+	esp.IO_MUX.SetGPIO_FUN_DRV(26, 3)
 	esp.SPI0.SetDATE_SPI_SMEM_SPICLK_FUN_DRV(3)
 
 	// GPIO33-37 (Octal D4-D7+DQS) are not configured by the ROM at boot
@@ -313,23 +313,10 @@ func calibratePSRAMTiming() (ok bool) {
 		}
 		*romDummyPlus1 = origRomDummyPlus1 + p.extraDummyLen
 
-		// Inline clear of SPI1 FIFO (W0..W15 registers).
-		esp.SPI1.W0.Set(0)
-		esp.SPI1.W1.Set(0)
-		esp.SPI1.W2.Set(0)
-		esp.SPI1.W3.Set(0)
-		esp.SPI1.W4.Set(0)
-		esp.SPI1.W5.Set(0)
-		esp.SPI1.W6.Set(0)
-		esp.SPI1.W7.Set(0)
-		esp.SPI1.W8.Set(0)
-		esp.SPI1.W9.Set(0)
-		esp.SPI1.W10.Set(0)
-		esp.SPI1.W11.Set(0)
-		esp.SPI1.W12.Set(0)
-		esp.SPI1.W13.Set(0)
-		esp.SPI1.W14.Set(0)
-		esp.SPI1.W15.Set(0)
+		// Clear the SPI1 FIFO.
+		for j := range esp.SPI1.W {
+			esp.SPI1.W[j].Set(0)
+		}
 
 		var readData [16]uint32
 		romOpiflashExecCmd(opiSpiNum, opiDtrMode, opiSyncRead, opiCmdBitLen, 0, opiAddrBitLen, opiRdDummy, nil, 0, (*byte)(unsafe.Pointer(&readData[0])), 512, opiCS1Mask, false)

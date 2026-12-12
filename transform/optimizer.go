@@ -125,7 +125,9 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 		}
 	default:
 		blockGlobalAllocPromotion(mod)
-		err := mod.RunPasses(prepPasses, llvm.TargetMachine{}, opts)
+		// Forward copies into read-only call arguments before SROA splits
+		// their sources into per-field stores.
+		err := mod.RunPasses(prepPasses+",function(memcpyopt)", llvm.TargetMachine{}, opts)
 		removeGlobalAllocPromotionMarker(mod)
 		if err != nil {
 			return []error{fmt.Errorf("could not build pass pipeline: %w", err)}
@@ -236,6 +238,9 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 	}
 
 	hasGCPass := MakeGCStackSlots(mod)
+	if config.ShadowStack() && MakeShadowFrames(mod) {
+		hasGCPass = true
+	}
 	if hasGCPass {
 		if err := llvm.VerifyModule(mod, llvm.PrintMessageAction); err != nil {
 			return []error{errors.New("GC pass caused a verification failure")}

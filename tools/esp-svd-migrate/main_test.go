@@ -27,17 +27,87 @@ var read = esp.TIMG0.T[0].UPDATE.Get
 var write = esp.TIMG0.T[0].UPDATE.Set
 var value = esp.APB_CTRL.DATE.Get()
 `
+	got, problems := migrateSource(t, "esp32", input)
+	if got != want || problems != 0 {
+		t.Fatalf("got %d problems and:\n%s\nwant no problems and:\n%s", problems, got, want)
+	}
+}
+
+func TestIndexedMethodCall(t *testing.T) {
+	const input = `package probe
+
+import "device/esp"
+
+func probe() uint32 {
+	esp.DPORT.SetAPP_BB_INT_MAP(1)
+	dport := esp.DPORT
+	dport.SetAPP_BB_INT_MAP(0)
+	return esp.DPORT.GetAPP_BB_INT_MAP()
+}
+`
+	const want = `package probe
+
+import "device/esp"
+
+func probe() uint32 {
+	esp.DPORT.SetCORE_1_INTR_MAP_MAP(2, 1)
+	dport := esp.DPORT
+	dport.SetCORE_1_INTR_MAP_MAP(2, 0)
+	return esp.DPORT.GetCORE_1_INTR_MAP_MAP(2)
+}
+`
+	got, problems := migrateSource(t, "esp32", input)
+	if got != want || problems != 0 {
+		t.Fatalf("got %d problems and:\n%s\nwant no problems and:\n%s", problems, got, want)
+	}
+
+	// A method value has no call to add the index to.
+	const value = `package probe
+
+import "device/esp"
+
+var set = esp.DPORT.SetAPP_BB_INT_MAP
+`
+	if got, problems := migrateSource(t, "esp32", value); got != value || problems != 1 {
+		t.Fatalf("got %d problems and:\n%s\nwant 1 problem and no change", problems, got)
+	}
+}
+
+func TestOtherReceiver(t *testing.T) {
+	// Neither the machine package nor the local type is from device/esp.
+	const input = `package probe
+
+import (
+	"device/esp"
+	"machine"
+)
+
+type timer struct{ T0UPDATE uint32 }
+
+var timg = esp.TIMG0
+
+var pin = machine.T0UPDATE
+var update = timer{}.T0UPDATE
+`
+	if got, problems := migrateSource(t, "esp32", input); got != input || problems != 0 {
+		t.Fatalf("got %d problems and:\n%s\nwant no problems and no change", problems, got)
+	}
+}
+
+// migrateSource runs the migration for chip on one file with the source
+// text, and returns the result and the number of problems.
+func migrateSource(t *testing.T, chip, src string) (string, int) {
+	t.Helper()
 	all, err := loadRules()
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	m := &migrator{chip: "esp32", all: all}
+	m := &migrator{chip: chip, all: all}
 	if err := m.loadStub(); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "probe.go")
-	if err := os.WriteFile(path, []byte(input), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	before := *writeFlag
@@ -50,15 +120,14 @@ var value = esp.APB_CTRL.DATE.Get()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != want || m.problems != 0 {
-		t.Fatalf("got %d problems and:\n%s\nwant no problems and:\n%s", m.problems, got, want)
-	}
+	return string(got), m.problems
 }
 
 func TestFileChips(t *testing.T) {
 	m := &migrator{
-		chip: "esp32",
-		all:  map[string]ruleSet{"esp32": {}, "esp32c3": {}, "esp32c6": {}},
+		chip:  "esp32",
+		all:   map[string]ruleSet{"esp32": {}, "esp32c3": {}, "esp32c6": {}},
+		chips: map[string]bool{"esp32": true, "esp32c3": true, "esp32c5": true, "esp32c6": true},
 	}
 	for _, tt := range []struct {
 		constraint string
@@ -73,6 +142,8 @@ func TestFileChips(t *testing.T) {
 			"tagQ",
 		}, " && ") + " || esp32c3", []string{"esp32", "esp32c3"}},
 		{"(esp32 && tinygo && !tinygo) || esp32c3", []string{"esp32c3"}},
+		{"esp32c3 || esp32c5", []string{"esp32c3"}},
+		{"esp32c5", nil},
 	} {
 		t.Run(tt.constraint, func(t *testing.T) {
 			f, err := parser.ParseFile(token.NewFileSet(), "probe.go", "//go:build "+tt.constraint+"\n\npackage probe\n", parser.ParseComments)

@@ -6,13 +6,20 @@ target triple = "wasm32-unknown-wasip1"
 %main.sliceField = type { { ptr, i32, i32 }, i32 }
 
 @tinygo.indirect-abi = appending global [1 x ptr] [ptr @main.indirectResult]
-@llvm.used = appending global [2 x ptr] [ptr @main.indirectResult, ptr @exportedArgs]
+@llvm.used = appending global [2 x ptr] [ptr @main.indirectResult, ptr @exportedArgs], section "llvm.metadata"
 
 declare void @runtime.trackPointer(ptr readonly captures(none), ptr, ptr) #0
 
 ; Function Attrs: nounwind
-define hidden void @main.init(ptr %context) unnamed_addr #1 {
+define internal void @"main.init$vars"(ptr %context) unnamed_addr #1 {
 entry:
+  ret void
+}
+
+; Function Attrs: nounwind
+define hidden void @main.init(ptr %0) unnamed_addr #1 {
+entry:
+  call void @"main.init$vars"(ptr undef)
   ret void
 }
 
@@ -58,36 +65,17 @@ entry:
   %s = call align 4 dereferenceable(12) ptr @runtime.alloc(i32 12, ptr nonnull inttoptr (i32 71 to ptr), ptr undef) #5
   call void @runtime.trackPointer(ptr nonnull %s, ptr nonnull %stackalloc, ptr undef) #5
   store ptr %s.text.data, ptr %s, align 4
-  %s.repack4 = getelementptr inbounds nuw i8, ptr %s, i32 4
-  store i32 %s.text.len, ptr %s.repack4, align 4
-  %s.repack2 = getelementptr inbounds nuw i8, ptr %s, i32 8
-  store i32 %s.n, ptr %s.repack2, align 4
-  br i1 false, label %deref.throw, label %deref.next
-
-deref.next:                                       ; preds = %entry
-  %.unpack = load ptr, ptr %s, align 4
-  %.elt6 = getelementptr inbounds nuw i8, ptr %s, i32 4
-  %.unpack7 = load i32, ptr %.elt6, align 4
-  call void @runtime.trackPointer(ptr %.unpack, ptr nonnull %stackalloc, ptr undef) #5
-  br i1 false, label %deref.throw, label %deref.next1
-
-deref.next1:                                      ; preds = %deref.next
-  %0 = getelementptr inbounds nuw i8, ptr %s, i32 8
-  %1 = load i32, ptr %0, align 4
-  %2 = add i32 %.unpack7, %1
-  ret i32 %2
-
-deref.throw:                                      ; preds = %deref.next, %entry
-  br label %unwind.return
-
-unwind.return:                                    ; preds = %deref.throw
-  ret i32 undef
+  %s.repack3 = getelementptr inbounds nuw i8, ptr %s, i32 4
+  store i32 %s.text.len, ptr %s.repack3, align 4
+  %s.repack1 = getelementptr inbounds nuw i8, ptr %s, i32 8
+  store i32 %s.n, ptr %s.repack1, align 4
+  call void @runtime.trackPointer(ptr %s.text.data, ptr nonnull %stackalloc, ptr undef) #5
+  %0 = add i32 %s.text.len, %s.n
+  ret i32 %0
 }
 
 ; Function Attrs: allockind("alloc,zeroed") allocsize(0)
 declare noalias nonnull ptr @runtime.alloc(i32, ptr, ptr) #2
-
-declare void @runtime.nilPanic(ptr) #0
 
 ; Function Attrs: nounwind
 define hidden i32 @main.unexpandedArg(%main.sliceField %s, ptr %context) unnamed_addr #1 {
@@ -98,35 +86,21 @@ entry:
   %s.elt = extractvalue %main.sliceField %s, 0
   %s.elt.elt = extractvalue { ptr, i32, i32 } %s.elt, 0
   store ptr %s.elt.elt, ptr %s1, align 4
-  %s1.repack5 = getelementptr inbounds nuw i8, ptr %s1, i32 4
-  %s.elt.elt6 = extractvalue { ptr, i32, i32 } %s.elt, 1
-  store i32 %s.elt.elt6, ptr %s1.repack5, align 4
-  %s1.repack7 = getelementptr inbounds nuw i8, ptr %s1, i32 8
-  %s.elt.elt8 = extractvalue { ptr, i32, i32 } %s.elt, 2
-  store i32 %s.elt.elt8, ptr %s1.repack7, align 4
-  %s1.repack3 = getelementptr inbounds nuw i8, ptr %s1, i32 12
-  %s.elt4 = extractvalue %main.sliceField %s, 1
-  store i32 %s.elt4, ptr %s1.repack3, align 4
-  br i1 false, label %deref.throw, label %deref.next
-
-deref.next:                                       ; preds = %entry
+  %s1.repack4 = getelementptr inbounds nuw i8, ptr %s1, i32 4
+  %s.elt.elt5 = extractvalue { ptr, i32, i32 } %s.elt, 1
+  store i32 %s.elt.elt5, ptr %s1.repack4, align 4
+  %s1.repack6 = getelementptr inbounds nuw i8, ptr %s1, i32 8
+  %s.elt.elt7 = extractvalue { ptr, i32, i32 } %s.elt, 2
+  store i32 %s.elt.elt7, ptr %s1.repack6, align 4
+  %s1.repack2 = getelementptr inbounds nuw i8, ptr %s1, i32 12
+  %s.elt3 = extractvalue %main.sliceField %s, 1
+  store i32 %s.elt3, ptr %s1.repack2, align 4
   %.unpack = load ptr, ptr %s1, align 4
-  %.elt9 = getelementptr inbounds nuw i8, ptr %s1, i32 4
-  %.unpack10 = load i32, ptr %.elt9, align 4
+  %.elt8 = getelementptr inbounds nuw i8, ptr %s1, i32 4
+  %.unpack9 = load i32, ptr %.elt8, align 4
   call void @runtime.trackPointer(ptr %.unpack, ptr nonnull %stackalloc, ptr undef) #5
-  br i1 false, label %deref.throw, label %deref.next2
-
-deref.next2:                                      ; preds = %deref.next
-  %0 = getelementptr inbounds nuw i8, ptr %s1, i32 12
-  %1 = load i32, ptr %0, align 4
-  %2 = add i32 %.unpack10, %1
-  ret i32 %2
-
-deref.throw:                                      ; preds = %deref.next, %entry
-  br label %unwind.return
-
-unwind.return:                                    ; preds = %deref.throw
-  ret i32 undef
+  %0 = add i32 %.unpack9, %s.elt3
+  ret i32 %0
 }
 
 ; Function Attrs: nounwind
@@ -136,25 +110,10 @@ entry:
   %s = call align 4 dereferenceable(8) ptr @runtime.alloc(i32 8, ptr nonnull inttoptr (i32 3 to ptr), ptr undef) #5
   call void @runtime.trackPointer(ptr nonnull %s, ptr nonnull %stackalloc, ptr undef) #5
   store i32 %s.len, ptr %s, align 4
-  %s.repack2 = getelementptr inbounds nuw i8, ptr %s, i32 4
-  store i32 %s.cap, ptr %s.repack2, align 4
-  br i1 false, label %deref.throw, label %deref.next
-
-deref.next:                                       ; preds = %entry
-  br i1 false, label %deref.throw, label %deref.next1
-
-deref.next1:                                      ; preds = %deref.next
-  %0 = getelementptr inbounds nuw i8, ptr %s, i32 4
-  %1 = load i32, ptr %s, align 4
-  %2 = load i32, ptr %0, align 4
-  %3 = add i32 %1, %2
-  ret i32 %3
-
-deref.throw:                                      ; preds = %deref.next, %entry
-  br label %unwind.return
-
-unwind.return:                                    ; preds = %deref.throw
-  ret i32 undef
+  %s.repack1 = getelementptr inbounds nuw i8, ptr %s, i32 4
+  store i32 %s.cap, ptr %s.repack1, align 4
+  %0 = add i32 %s.len, %s.cap
+  ret i32 %0
 }
 
 ; Function Attrs: nounwind

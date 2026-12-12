@@ -9,12 +9,9 @@ import (
 	"unsafe"
 )
 
-//go:extern tinygo_saved_ra
-var tinygo_saved_ra uintptr
-
 // enableLine enables CPU interrupt line num as a rising edge interrupt with
 // the default priority.
-func enableLine(num int) {
+func enableLine(num uintptr) {
 	mask := riscv.DisableInterrupts()
 
 	// enable CPU interrupt number num
@@ -24,7 +21,7 @@ func enableLine(num int) {
 	esp.INTERRUPT_CORE0.CPU_INT_TYPE.SetBits(1 << num)
 
 	// Set default threshold to defaultThreshold
-	reg := (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.INTERRUPT_CORE0.CPU_INT_PRI0), num*4))
+	reg := (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.INTERRUPT_CORE0.CPU_INT_PRI[0]), num*4))
 	reg.Set(defaultThreshold)
 
 	// Reset interrupt before reenabling
@@ -65,7 +62,7 @@ func handleInterrupt() {
 		mepc := riscv.MEPC.Get()
 		// Using threshold to temporary disable this interrupts.
 		// FYI: using CPU interrupt enable bit make runtime to loose interrupts.
-		reg := (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.INTERRUPT_CORE0.CPU_INT_PRI0), interruptNumber*4))
+		reg := (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.INTERRUPT_CORE0.CPU_INT_PRI[0]), interruptNumber*4))
 		thresholdSave := reg.Get()
 		reg.Set(disableThreshold)
 		riscv.Asm("fence")
@@ -115,25 +112,5 @@ func handleInterrupt() {
 		// We could implement support for unsupported instructions here (such as
 		// misaligned loads). However, for now we'll just print a fatal error.
 		handleException(mcause)
-	}
-}
-
-func handleException(mcause uintptr) {
-	println("*** Exception:     pc:", riscv.MEPC.Get())
-	println("*** Exception:   code:", uint32(mcause&0x1f))
-	println("*** Exception: mcause:", mcause)
-	println("*** Exception:     ra:", tinygo_saved_ra)
-	switch uint32(mcause & 0x1f) {
-	case riscv.InstructionAccessFault:
-		println("***    virtual address:", riscv.MTVAL.Get())
-	case riscv.IllegalInstruction:
-		println("***            opcode:", riscv.MTVAL.Get())
-	case riscv.LoadAccessFault:
-		println("***      read address:", riscv.MTVAL.Get())
-	case riscv.StoreOrAMOAccessFault:
-		println("***     write address:", riscv.MTVAL.Get())
-	}
-	for {
-		riscv.Asm("wfi")
 	}
 }

@@ -1108,6 +1108,12 @@ func (p *cgoPackage) isEquivalentAST(a, b ast.Node) bool {
 		// Note: this comparison is not correct in general ("1e2" equals "100"),
 		// but is correct for its use in the cgo package.
 		return node.Value == b.Value
+	case *ast.BinaryExpr:
+		b, ok := b.(*ast.BinaryExpr)
+		if !ok {
+			return false
+		}
+		return node.Op == b.Op && p.isEquivalentAST(node.X, b.X) && p.isEquivalentAST(node.Y, b.Y)
 	case *ast.CommentGroup:
 		b, ok := b.(*ast.CommentGroup)
 		if !ok {
@@ -1203,6 +1209,12 @@ func (p *cgoPackage) isEquivalentAST(a, b ast.Node) bool {
 			return false
 		}
 		return node.Name == b.Name
+	case *ast.ParenExpr:
+		b, ok := b.(*ast.ParenExpr)
+		if !ok {
+			return false
+		}
+		return p.isEquivalentAST(node.X, b.X)
 	case *ast.SelectorExpr:
 		b, ok := b.(*ast.SelectorExpr)
 		if !ok {
@@ -1236,6 +1248,12 @@ func (p *cgoPackage) isEquivalentAST(a, b ast.Node) bool {
 			return false
 		}
 		return p.isEquivalentAST(node.Type, b.Type)
+	case *ast.UnaryExpr:
+		b, ok := b.(*ast.UnaryExpr)
+		if !ok {
+			return false
+		}
+		return node.Op == b.Op && p.isEquivalentAST(node.X, b.X)
 	case *ast.ValueSpec:
 		b, ok := b.(*ast.ValueSpec)
 		if !ok {
@@ -1329,7 +1347,8 @@ func (f *cgoFile) getASTDeclNode(name string, found clangCursor) ast.Node {
 		// we need to check whether the AST for this definition is equivalent.
 		f.defined[name] = nil
 		newNode, _ := f.createASTNode(name, found)
-		if !f.isEquivalentAST(node, newNode) {
+		// A nil node means createASTNode already reported an error.
+		if newNode != nil && !f.isEquivalentAST(node, newNode) {
 			// It's not. Return a nice error with both locations.
 			// Original cgo reports an error like
 			//   cgo: inconsistent definitions for C.myint

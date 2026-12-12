@@ -34,6 +34,12 @@ func wasmEntryReactor() {
 	heapEnd = uintptr(wasm_memory_size(0) * wasmPageSize)
 	initHeap()
 	initRand()
+	initPutchar()
+
+	if initInRun {
+		// Package initializers run later, from the exported entry point.
+		return
+	}
 
 	if hasScheduler {
 		// A package initializer might do funky stuff like start a goroutine and
@@ -73,6 +79,7 @@ func wasmExportCheckRun() {
 	case mainExited:
 		runtimePanic(errWasmAfterMain)
 	}
+	wasmExportInit()
 }
 
 // Called from within a //go:wasmexport wrapper (the one that's exported from

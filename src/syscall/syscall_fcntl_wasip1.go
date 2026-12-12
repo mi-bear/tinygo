@@ -1,4 +1,4 @@
-//go:build wasip1
+//go:build wasip1 && !wasip3
 
 package syscall
 
@@ -53,6 +53,21 @@ func Fcntl(fd int, cmd int, arg int) (val int, err error) {
 		err = ENOSYS
 		return
 	}
+}
+
+// SetNonblock sets or clears O_NONBLOCK on fd.
+func SetNonblock(fd int, nonblocking bool) error {
+	flags, err := Fcntl(fd, F_GETFL, 0)
+	if err != nil {
+		return err
+	}
+	if nonblocking {
+		flags |= O_NONBLOCK
+	} else {
+		flags &^= O_NONBLOCK
+	}
+	_, err = Fcntl(fd, F_SETFL, flags)
+	return err
 }
 
 // Filetype is the wasi filetype tag returned by fd_fdstat_get for any
